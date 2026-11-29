@@ -312,6 +312,27 @@ function firstCwd(file) {
   } catch { return null; } finally { if (fd !== undefined) fs.closeSync(fd); }
 }
 
+// Сессии, запущенные по делу треда: программа, которая запускает отдельный `claude -p` для треда — например, проверка в хуке
+// конца хода, — до запуска кладёт файл <папка журналов проекта>/<номер треда>/children/<номер сессии>.json с полем turn —
+// номером записи, открывшей ход. Такая сессия — не тред, а часть этого хода. Номер сессии → { parent, turn }.
+export function childSessions(projectDir) {
+  const out = new Map();
+  let names = [];
+  try { names = fs.readdirSync(projectDir, { withFileTypes: true }); } catch { return out; }
+  for (const d of names) {
+    if (!d.isDirectory()) continue;
+    const dir = path.join(projectDir, d.name, 'children');
+    let kids = [];
+    try { kids = fs.readdirSync(dir); } catch { continue; }
+    for (const k of kids.filter((n) => n.endsWith('.json'))) {
+      let link = {};
+      try { link = JSON.parse(fs.readFileSync(path.join(dir, k), 'utf8')); } catch { /* связь без номера хода: ход найдётся по времени */ }
+      out.set(k.slice(0, -5), { parent: d.name, turn: typeof link.turn === 'string' ? link.turn : null });
+    }
+  }
+  return out;
+}
+
 // The same folder without creating it: a reader must leave no trace on disk.
 export const cacheRoot = () => process.env.CLAUDE_USAGE_DIR || path.join(os.homedir(), '.claude', 'usage-counter');
 

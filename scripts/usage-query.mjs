@@ -128,7 +128,18 @@ for (const thread of data.threads) {
     if (BY === 'thread') keys = [thread.title || thread.turns[0]?.text || thread.id.slice(0, 8)];
     else if (BY === 'project') keys = [thread.projectLabel || thread.project];
     else if (BY === 'day') keys = [dayKey(turn.at)];
-    else if (BY === 'model') keys = [(turn.model || thread.model || 'неизвестно').replace('claude-', '')];
+    else if (BY === 'model' && turn.children?.model) {
+      // Запуск по делу треда — например, приёмщик — работал своей моделью: его доля хода идёт в её строку.
+      const kid = { totals: turn.children.totals, usd: turn.children.usd, requests: turn.children.requests };
+      const own = { ...turn, usd: turn.usd - kid.usd, totals: Object.fromEntries(Object.entries(turn.totals).map(([k, v]) => [k, v - (kid.totals[k] || 0)])) };
+      for (const [model, part] of [[turn.model || thread.model, own], [turn.children.model, kid]]) {
+        const k = (model || 'неизвестно').replace('claude-', '');
+        if (!groups.has(k)) groups.set(k, emptyBucket());
+        bucketAdd(groups.get(k), part, '');
+      }
+      bucketAdd(grand, turn);
+      continue;
+    } else if (BY === 'model') keys = [(turn.model || thread.model || 'неизвестно').replace('claude-', '')];
     else if (BY === 'effort') keys = [turn.effort || 'неизвестно'];
     else if (BY === 'client') keys = [turn.client || 'неизвестно'];
     else if (BY === 'tool') keys = Object.keys(turn.tools || {});

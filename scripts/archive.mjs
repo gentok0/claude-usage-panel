@@ -66,6 +66,10 @@ export function readArchive(dir = archiveDir()) {
 // have already lost is kept untouched.
 export function updateArchive(data, dir = archiveDir()) {
   const months = new Map();
+  // Сессия, запущенная по делу треда, отдельным тредом в архиве не живёт: её деньги — в ходе треда. Её месяцы просматриваются,
+  // даже если ходов окна в них нет: прежний сборщик мог оставить там её отдельную копию.
+  const gone = new Set((data.children || []).map((c) => c.id));
+  for (const c of data.children || []) for (const m of c.months) if (m.length === 7 && !months.has(m)) months.set(m, new Map());
   for (const thread of data.threads) {
     for (const turn of thread.turns) {
       const month = String(turn.at || '').slice(0, 7);
@@ -86,8 +90,9 @@ export function updateArchive(data, dir = archiveDir()) {
       before = fs.readFileSync(file, 'utf8');
       stored = JSON.parse(before).threads || [];
     } catch { /* first month */ }
+    if (!bucket.size && !stored.some((t) => gone.has(t.id))) continue;
 
-    const byId = new Map(stored.map((t) => [t.id, t]));
+    const byId = new Map(stored.filter((t) => !gone.has(t.id)).map((t) => [t.id, t]));
     for (const [id, live] of bucket) {
       const old = byId.get(id);
       if (!old) { byId.set(id, { ...live, turns: live.turns.slice().sort(byTime) }); continue; }

@@ -7,7 +7,7 @@ import path from 'node:path';
 import os from 'node:os';
 import {
   cacheDir, emptyTotals, addTotals, scanTranscript, sumModels, isRealRequest, normalizeModel,
-  priceRecord, PRICES, senderMarks, sentByPerson, namesJournalDir,
+  priceRecord, PRICES, senderMarks, sentByPerson, namesJournalDir, childSessions,
 } from './usage-lib.mjs';
 import { updateArchive, writeAtomic } from './archive.mjs';
 import { attachmentsOf, saveAttachments } from './attachments.mjs';
@@ -186,7 +186,8 @@ function readLog(file, thread, seen, unpriced) {
       if (t) {
         turn = {
           ...(files.length ? { files } : {}),
-          at: rec.timestamp, text: caption(t, lastAnswer),
+          // Номер записи, открывшей ход: по нему сессия, запущенная по делу треда, находит свой ход.
+          uuid: rec.uuid, at: rec.timestamp, text: caption(t, lastAnswer),
           // Whole message, uncut: the search runs over this field, and a cut here
           // makes it silently blind past the first paragraph.
           full: tidy(strip(t)),
@@ -360,6 +361,30 @@ const PARSER = JSON.stringify([
   PRICES,
 ]);
 
+// Сессия, запущенная по делу треда, — например, приёмщик, — не тред: её деньги и токены входят в сумму и столбцы хода, из
+// которого её запустили, а в данных хода лежат ещё и отдельной цифрой — с её моделью. Стол, срок кэша, промахи и число
+// запросов хода остаются его собственными. Журнала треда уже нет — его ходы живут в архиве, и деньги запуска там уже учтены.
+function foldChildren(list, children) {
+  const byId = new Map(list.map((t) => [t.id, t]));
+  const kids = new Set();
+  for (const [id, link] of children) {
+    const kid = byId.get(id);
+    if (!kid) continue;
+    kids.add(id);
+    const parent = byId.get(link.parent);
+    if (!parent || !kid.requests) continue;
+    const turn = parent.turns.find((x) => link.turn && x.uuid === link.turn) || parent.turns.filter((x) => x.at <= kid.firstAt).at(-1);
+    if (!turn) continue;
+    const share = { ...kid.totals, requests: 0 };
+    addTotals(turn.totals, share);
+    addTotals(parent.totals, share);
+    turn.usd += kid.totals.usd;
+    const was = turn.children || { usd: 0, requests: 0, totals: emptyTotals() };
+    turn.children = { usd: was.usd + kid.totals.usd, requests: was.requests + kid.requests, model: kid.model, totals: addTotals(was.totals, share) };
+  }
+  return kids;
+}
+
 function build(currentDir) {
   const threads = [];
   // Модель, которой нет в таблице цен, считается по нулям — панель должна сказать об этом вслух.
@@ -374,6 +399,7 @@ function build(currentDir) {
     if (cached.parser === PARSER) before = cached.files;
   } catch { /* первый тик */ }
   const parsed = {};
+  const children = new Map();
   for (const project of fs.readdirSync(PROJECTS)) {
     // Сверка ставок работает во временной папке и удаляет свой журнал за собой,
     // но тик сборщика может успеть между запросом и уборкой — тогда пробная сессия
@@ -382,6 +408,7 @@ function build(currentDir) {
     const dir = path.join(PROJECTS, project);
     let entries = [];
     try { entries = fs.readdirSync(dir); } catch { continue; }
+    for (const [id, link] of childSessions(dir)) children.set(id, link);
     for (const name of entries.filter((n) => n.endsWith('.jsonl'))) {
       const file = path.join(dir, name);
       let stat;
@@ -398,9 +425,12 @@ function build(currentDir) {
   }
   // Снимок разбора пишется до того, как ниже ходы получат вход, а треды потеряют список организаций.
   if (STORE) writeAtomic(cacheFile, JSON.stringify({ parser: PARSER, files: parsed }));
+  const kids = foldChildren(Object.values(parsed).map((e) => e.thread), children);
+  const gone = [];
   for (const { thread, unpriced: models } of Object.values(parsed)) {
     for (const [model, n] of Object.entries(models)) unpriced[model] = (unpriced[model] || 0) + n;
-    if (thread.requests) threads.push(thread);
+    if (kids.has(thread.id)) gone.push({ id: thread.id, months: [...new Set(thread.turns.map((x) => String(x.at).slice(0, 7)))] });
+    else if (thread.requests) threads.push(thread);
   }
   threads.sort((a, b) => (a.lastAt < b.lastAt ? 1 : -1));
   const { list, current: login } = logins(new Date().toISOString());
@@ -430,6 +460,8 @@ function build(currentDir) {
     currentLabel: label(current, (threads.find((t) => t.project === current) || {}).dir),
     unpriced,
     account: login ? { line: login.line, short: login.short } : null,
+    // Сессии, запущенные по делу треда: архив не держит их отдельными тредами.
+    children: gone,
     threads: threads.map((t) => ({
       ...t, usd: sumModels({ x: t.totals }).usd, projectLabel: label(t.project, t.dir),
     })),
