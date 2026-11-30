@@ -241,16 +241,24 @@ function renderAlert(unpriced) {
 const freshTurn = (turns) => turns.slice().reverse().find((x) => x.requests > 0);
 const cacheEnd = (turn) => new Date(turn.lastAt || turn.at).getTime() + 3600e3;
 
-// Срок кэша висит всегда; жив ли он, говорит цена входа: чтение стола или его перезапись.
-function cacheCell(turn, current) {
+// Срок кэша висит всегда; жив ли он, говорит цена входа: чтение стола или его перезапись. В треде, где ход принимает
+// приёмщик, вход — ещё и его первый запрос: каждый ход он заново читает свои инструкции и разговор треда.
+function cacheCell(turn, current, kid) {
   if (!turn) return DASH;
   const end = cacheEnd(turn);
   const d = new Date(end);
   const time = `${p2(d.getHours())}:${p2(d.getMinutes())}`;
   const live = end > Date.now();
-  const entry = current ? (live ? turn.entryLive : turn.entryCold) : null;
-  const tip = live ? `кэш жив до ${time}, вход — чтение стола` : `кэш истёк в ${time}, вход — перезапись стола`;
-  return `<span class="muted" title="${tip}">${time}${entry == null ? '' : '/' + usd(entry)}</span>`;
+  const own = current ? (live ? turn.entryLive : turn.entryCold) : null;
+  const tip = [`${live ? `кэш жив до ${time}, вход — чтение стола` : `кэш истёк в ${time}, вход — перезапись стола`}${own == null ? '' : ` ${usd(own)}`}`];
+  let entry = own;
+  if (own != null && kid) {
+    const warm = new Date(kid.until).getTime() > Date.now();
+    const part = warm ? kid.warm : kid.cold;
+    entry += part;
+    tip.push(`+ приёмщик ${usd(part)}: инструкции ${tok(kid.prefix)} — ${warm ? 'из кэша' : 'запись'}, разговор треда ${tok(kid.history)} — запись`);
+  }
+  return `<span class="muted" title="${esc(tip.join('\n'))}">${time}${entry == null ? '' : '/' + usd(entry)}</span>`;
 }
 
 function shape(t, missTokens) {
@@ -324,11 +332,16 @@ function articleCells(s, tip = '') {
 const gauge = (pct) => `<span class="gauge" style="--f:${Math.max(0, Math.min(100, pct))}%"><i>${pct}%</i></span>`;
 
 // Насколько был полон стол в этот момент. У строки запроса это показывает рост
-// треда снизу вверх; прочерк — только когда журнал не записал значение.
-function tableCell(table, limitTokens) {
+// треда снизу вверх; прочерк — только когда журнал не записал значение. У хода с
+// приёмщиком два стола, у каждого своё окно: исполнителя «И» и приёмщика «П».
+const fill = (table, limit) => {
+  const pct = Math.round((table / limit) * 100);
+  return `<span class="${pct >= 80 ? 'warn' : ''}">${gauge(pct)} ${tok(table)}/${tok(limit)}</span>`;
+};
+function tableCell(table, limitTokens, kid) {
   if (!table) return '<span class="col-table num">—</span>';
-  const pct = Math.round((table / limitTokens) * 100);
-  return `<span class="col-table muted ${pct >= 80 ? 'warn' : ''}">${gauge(pct)} ${tok(table)}/${tok(limitTokens)}</span>`;
+  if (!kid || !kid.table) return `<span class="col-table muted">${fill(table, limitTokens)}</span>`;
+  return `<span class="col-table muted">И ${fill(table, limitTokens)}<br>П ${fill(kid.table, kid.compactAt || limitTokens)}</span>`;
 }
 
 // One selection for the whole panel. The period cuts by the exact time of each
@@ -432,6 +445,9 @@ function groupRow(name, account) {
   return `<div class="gr"><span>${esc(name)}</span>${account ? `<span class="acct"> · ${esc(account.line)}</span>` : ''}</div>`;
 }
 
+// Модель и уровень усилий участника хода — исполнителя или приёмщика.
+const who = (x) => `${esc((x.model || '').replace('claude-', ''))} ${esc(x.effort || '')}`.trim();
+
 // Чем оплачивались ходы выборки, по порядку: у треда, где вход сменился, оба способа.
 const payCell = (turns) => {
   const ways = [...new Set(turns.map((x) => x.account && x.account.short).filter(Boolean))];
@@ -489,15 +505,43 @@ function render() {
   list.classList.toggle('with-input', showInput);
   list.innerHTML = threads.length ? html + grandRow : '<div class="empty">За выбранный период ничего нет.</div>';
 
-  // Цена входа меняется в миг, когда кэш истекает, даже если новых данных нет.
+  // Цена входа меняется в миг, когда истекает кэш треда или инструкций приёмщика, даже если новых данных нет.
   const now = Date.now();
-  const ends = threads.map((t) => freshTurn(t.window.turns)).filter(Boolean).map(cacheEnd).filter((e) => e > now);
+  const ends = [...threads.map((t) => freshTurn(t.window.turns)).filter(Boolean).map(cacheEnd),
+    ...threads.filter((t) => t.childEntry).map((t) => new Date(t.childEntry.until).getTime())].filter((e) => e > now);
   clearTimeout(flipTimer);
-  if (ends.length) flipTimer = setTimeout(render, Math.min(...ends) - now + 1000);
+  if (ends.length) flipTimer = setTimeout(refresh, Math.min(...ends) - now + 1000);
   // Время хода растёт и без новых данных.
   clearTimeout(tickTimer);
-  if (busy.size) tickTimer = setTimeout(render, 30e3);
+  if (busy.size) tickTimer = setTimeout(refresh, 30e3);
 }
+
+// Подсказка браузера живёт, пока жив элемент под мышью, а перерисовка заменяет все строки — пока идёт тред, это каждые
+// несколько секунд. Поэтому обновление, которое пришло само, ждёт, пока мышь уйдёт с элемента с подсказкой, но не
+// дольше HOLD. Клик перерисовывает сразу.
+const HOLD = 10e3;
+let hovered = null;
+let hoverSince = 0;
+let pending = false;
+let holdTimer = 0;
+function refresh() {
+  if (!hovered) { render(); return; }
+  pending = true;
+  clearTimeout(holdTimer);
+  holdTimer = setTimeout(release, Math.max(0, hoverSince + HOLD - Date.now()));
+}
+function release() {
+  clearTimeout(holdTimer);
+  if (pending) { pending = false; render(); }
+}
+function hover(el) {
+  if (el === hovered) return;
+  hovered = el;
+  hoverSince = Date.now();
+  if (!el) release();
+}
+document.addEventListener('mouseover', (e) => hover((e.target.closest && e.target.closest('[title]')) || null));
+document.documentElement.addEventListener('mouseleave', () => hover(null));
 
 function threadRows(t) {
   // Percent of the auto-compaction threshold, not of the raw window: that is where
@@ -517,6 +561,8 @@ function threadRows(t) {
   // Срок кэша — тоже состояние выборки, а цена входа — только нынешнего хода треда:
   // у старого хода из поиска она не значит ничего.
   const current = Boolean(top) && top.at === (freshTurn(t.turns) || {}).at;
+  // Стол приёмщика у строки треда — у последнего хода выборки, который он принимал: каждый ход он начинает заново.
+  const kidTop = (turns.find((x) => x.children && x.children.table) || {}).children;
   const run = runningAt(t);
 
   const head = `<div class="tr" data-id="${t.id}">
@@ -524,11 +570,11 @@ function threadRows(t) {
     <span class="name" title="${esc(threadName(t))}">${run ? SPIN : ''}${esc(threadName(t))}</span>
     <span class="sum">${usd(t.window.usd)}</span>
     ${run ? going(run) : `<span class="muted">${when(at)}</span>`}
-    ${cacheCell(top, current)}
+    ${cacheCell(top, current, t.childEntry)}
     ${DASH}
     ${articleCells(t.window.sum)}
     ${payCell(t.window.turns)}
-    ${tableCell(tableNow, limitTokens)}
+    ${tableCell(tableNow, limitTokens, kidTop)}
   </div>`;
 
   if (!isOpen) return head;
@@ -552,10 +598,10 @@ function threadRows(t) {
     <span class="sum">${usd(x.usd)}</span>
     ${x.at === run ? going(run) : `<span class="muted">${when(x.at)}</span>`}
     ${DASH}
-    <span class="muted">${esc((x.model || '').replace('claude-', ''))} ${esc(x.effort || '')}</span>
+    <span class="muted">И: ${who(x)}${x.children ? `<br>П: ${who(x.children)}` : ''}</span>
     ${articleCells(shape(x.totals, x.missTokens), missTip(x))}
     ${payCell([x])}
-    ${tableCell(x.table, x.compactAt || limitTokens)}
+    ${tableCell(x.table, x.compactAt || limitTokens, x.children)}
   </div>` + (shown ? `<div class="qt">${body}</div>` : '');
   }).join('');
 
@@ -596,11 +642,11 @@ document.addEventListener('click', (e) => {
 
 window.addEventListener('message', (e) => {
   const m = e.data;
-  if (m && m.kind === 'busy') { busy = new Set(m.ids || []); render(); return; }
+  if (m && m.kind === 'busy') { busy = new Set(m.ids || []); refresh(); return; }
   if (m && m.kind === 'archive') archive = m.threads || [];
   else state = (m && m.kind === 'live' ? m.data : m) || { threads: [] };
   merged = null;
-  render();
+  refresh();
 });
 vscode.postMessage('ready');
 render();

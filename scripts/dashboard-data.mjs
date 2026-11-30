@@ -238,6 +238,8 @@ function readLog(file, thread, seen, unpriced) {
     thread.compactAt = COMPACT_AT(thread.contextSize);
     const u = rec.message.usage;
     thread.table = (u.input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0);
+    // Сколько первый запрос сессии прочитал из кэша: у запуска по делу треда это его инструкции — префикс, общий для всех запусков.
+    thread.firstRead ??= u.cache_read_input_tokens ?? 0;
 
     // Every request belongs to a turn, so a period cuts by the exact timestamp of
     // the request rather than by whole days. Requests that arrive before the first
@@ -301,6 +303,11 @@ function readLog(file, thread, seen, unpriced) {
       readRate: known ? cost({ cache_read_input_tokens: 1e6 }) / 1e6 : 0 });
   }
   thread.title = named || thread.title || lastPrompt;
+  // Итоговый ответ хода — его последний запрос, если в нём нет вызовов инструментов. Его каждый ход заново читает запуск по
+  // делу треда, и вход такого запуска считается по нему: токены ответа — вывод запроса без размышлений.
+  const last = new Map();
+  for (const ask of asks.values()) if (ask.turn && !(last.get(ask.turn)?.seq > ask.seq)) last.set(ask.turn, ask);
+  for (const [turn, ask] of last) if (ask.text && !Object.keys(ask.tools).length) turn.answer = { chars: ask.text, tokens: ask.gen };
   // Входы вызовов — оценка: клиент не сообщает, сколько токенов ушло на них. Генерация запроса без размышлений
   // делится с текстом ответа по доле символов; перечитывание — те же токены в каждом следующем запросе треда по ставке чтения кэша.
   for (const ask of asks.values()) {
@@ -379,7 +386,7 @@ function addShare(to, s) {
 
 // Сессия, запущенная по делу треда, — например, приёмщик, — не тред: каждая её статья — деньги и токены, размышления, промахи
 // кэша с причинами, запросы, вызовы инструментов и их входы — входит в ход, из которого её запустили, а в данных хода лежит
-// ещё и отдельной долей с её моделью. Стол, срок кэша и цена входа хода остаются его собственными. Журнала треда уже нет — его
+// ещё и отдельной долей с её моделью и столом. Стол и срок кэша хода остаются его собственными. Журнала треда уже нет — его
 // ходы живут в архиве, и запуск там уже учтён.
 function foldChildren(list, children) {
   const byId = new Map(list.map((t) => [t.id, t]));
@@ -398,10 +405,46 @@ function foldChildren(list, children) {
     addTotals(parent.totals, share.totals);
     parent.requests += share.requests;
     turn.children = addShare(turn.children || { usd: 0, requests: 0, missTokens: 0, totals: emptyTotals() }, share);
-    turn.children.model = kid.model;
-    turn.children.effort = kid.effort;
+    // Модель, уровень усилий и стол — последнего запуска хода: стол у каждой сессии свой, со своим окном.
+    if (!(turn.children.at > kid.lastAt)) Object.assign(turn.children, { at: kid.lastAt, model: kid.model, effort: kid.effort, table: kid.table, compactAt: kid.compactAt });
   }
   return kids;
+}
+
+// Вход в тред проекта, где ходы принимает запуск по делу треда, — ещё и первый запрос нового запуска: каждый ход тот заново
+// читает свои инструкции — из кэша, если любой запуск читал их меньше часа назад, — и разговор треда, который пишет в кэш.
+// Принимает ли проект ходы, видно по его последним ходам: у них есть запуск. Инструкции — самый длинный префикс, который запуск
+// прочитал из кэша первым запросом. Разговор — сообщения людей и итоговые ответы, как его получает приёмщик судьи: токены ответа
+// точные, ответ длиннее ANSWER_CAP символов урезан, а сообщения с подписями переводятся в токены по соотношению символов и токенов
+// в ответах треда.
+const ANSWER_CAP = 12000;
+const LABELS = 80;
+const RECENT = 3;
+function childEntries(list, kids) {
+  const runs = list.filter((t) => kids.has(t.id) && t.requests);
+  if (!runs.length) return;
+  const prefix = Math.max(...runs.map((t) => t.firstRead || 0));
+  const until = new Date(Math.max(...runs.map((t) => Date.parse(t.lastAt))) + HOUR).toISOString();
+  const recent = new Map();
+  for (const t of list) {
+    if (kids.has(t.id)) continue;
+    recent.set(t.project, [...(recent.get(t.project) || []), ...t.turns.filter((x) => x.requests)].sort((a, b) => (a.at < b.at ? 1 : -1)).slice(0, RECENT));
+  }
+  for (const t of list) {
+    const kid = (recent.get(t.project) || []).find((x) => x.children)?.children;
+    const said = t.turns.filter((x) => x.answer);
+    const chars = said.reduce((n, x) => n + x.answer.chars, 0);
+    const tokens = said.reduce((n, x) => n + x.answer.tokens, 0);
+    if (kids.has(t.id) || !kid || !chars || !tokens) continue;
+    const history = Math.round(t.turns.filter((x) => !x.service).reduce((n, x) => {
+      const words = (x.full || '').length + (x.followups || []).reduce((m, f) => m + (f.full || '').length, 0);
+      return n + ((words + LABELS) * tokens) / chars + (x.answer ? x.answer.tokens * Math.min(1, ANSWER_CAP / x.answer.chars) : 0);
+    }, 0));
+    const write = priceRecord({ cache_creation: { ephemeral_1h_input_tokens: history } }, kid.model).usd;
+    const prefixRead = priceRecord({ cache_read_input_tokens: prefix }, kid.model).usd;
+    const prefixWrite = priceRecord({ cache_creation: { ephemeral_1h_input_tokens: prefix } }, kid.model).usd;
+    t.childEntry = { prefix, history, until, warm: prefixRead + write, cold: prefixWrite + write };
+  }
 }
 
 function build(currentDir) {
@@ -445,6 +488,7 @@ function build(currentDir) {
   // Снимок разбора пишется до того, как ниже ходы получат вход, а треды потеряют список организаций.
   if (STORE) writeAtomic(cacheFile, JSON.stringify({ parser: PARSER, files: parsed }));
   const kids = foldChildren(Object.values(parsed).map((e) => e.thread), children);
+  childEntries(Object.values(parsed).map((e) => e.thread), kids);
   const gone = [];
   for (const { thread, unpriced: models } of Object.values(parsed)) {
     for (const [model, n] of Object.entries(models)) unpriced[model] = (unpriced[model] || 0) + n;
