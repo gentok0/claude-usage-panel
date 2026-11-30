@@ -117,6 +117,9 @@ export function emptyTotals() {
     usdCacheWrite5m: 0,
     usdOutput: 0,
     usdWebSearch: 0,
+    usdThinking: 0,
+    miss: 0,
+    usdMiss: 0,
   };
 }
 
@@ -126,7 +129,7 @@ export function addTotals(a, b) {
 }
 
 // One transcript record -> per-request totals with price applied.
-export function priceRecord(usage, model) {
+export function priceRecord(usage, model, missTokens = 0) {
   const key = normalizeModel(model);
   const base = PRICES[key];
   const fast = usage.speed === 'fast';
@@ -156,6 +159,9 @@ export function priceRecord(usage, model) {
     usdCacheWrite5m: 0,
     usdOutput: 0,
     usdWebSearch: 0,
+    usdThinking: 0,
+    miss: missTokens,
+    usdMiss: 0,
   };
 
   if (p) {
@@ -165,6 +171,9 @@ export function priceRecord(usage, model) {
     t.usdCacheWrite1h = rate(t.cacheWrite1h, p.w1h);
     t.usdCacheWrite5m = rate(t.cacheWrite5m, p.w5m);
     t.usdOutput = rate(t.output, p.out);
+    // Размышления входят в ответ и стоят по его ставке; промах — запись переписанных токенов минус их чтение.
+    t.usdThinking = rate(t.thinking, p.out);
+    if (missTokens) t.usdMiss = t.usdCacheWrite1h + t.usdCacheWrite5m - rate(missTokens, p.read);
   }
   t.usdWebSearch = t.webSearch * WEB_SEARCH_USD;
   t.usd =
@@ -194,7 +203,7 @@ export function tableSize(usage) {
   return (usage.input_tokens ?? 0) + (usage.cache_read_input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0);
 }
 
-// Цена промаха кэша — разница ставок записи и чтения, взятых из цен самого хода: у каждой модели своя.
+// Цена промаха у хода из старого архива, где её ещё не посчитал сборщик: разница средних ставок записи и чтения хода.
 export function missUsdOf(totals, missTokens) {
   const written = totals.cacheWrite1h + totals.cacheWrite5m;
   if (!missTokens || !written) return 0;
@@ -202,6 +211,11 @@ export function missUsdOf(totals, missTokens) {
   const read = totals.cacheRead ? totals.usdCacheRead / totals.cacheRead : 0;
   return missTokens * (write - read);
 }
+
+// Деньги размышлений и промаха сборщик считает в каждом запросе по ставкам его модели, поэтому они точны и у хода из запросов
+// разных моделей — например, исполнителя и приёмщика. У хода из старого архива этих полей нет: там средняя ставка хода.
+export const thinkingUsdOf = (t) => (typeof t.usdThinking === 'number' ? t.usdThinking : t.output ? (t.usdOutput * t.thinking) / t.output : 0);
+export const turnMissUsd = (t, missTokens) => (typeof t.usdMiss === 'number' ? t.usdMiss : missUsdOf(t, missTokens));
 
 // Причины промаха кэша, которые называет сборщик; панель держит у себя те же слова.
 export const MISS_CAUSES = {
@@ -234,11 +248,12 @@ export function scanTranscript(text, seen, byModel, ctx) {
     seen.add(id);
     const model = normalizeModel(rec.message.model);
     if (!byModel[model]) byModel[model] = emptyTotals();
-    const priced = priceRecord(usage, rec.message.model);
+    const miss = ctx ? missCheck(ctx.prevTable, usage) : 0;
+    const priced = priceRecord(usage, rec.message.model, miss);
     if (ctx) {
-      priced.missTokens = missCheck(ctx.prevTable, usage);
+      priced.missTokens = miss;
       ctx.prevTable = tableSize(usage);
-      ctx.missTokens = (ctx.missTokens || 0) + priced.missTokens;
+      ctx.missTokens = (ctx.missTokens || 0) + miss;
     }
     addTotals(byModel[model], priced);
     last = priced;

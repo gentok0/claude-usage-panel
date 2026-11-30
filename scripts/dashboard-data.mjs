@@ -270,6 +270,7 @@ function readLog(file, thread, seen, unpriced) {
       const slot = ((turn.missCauses ||= {})[missCause(rec, prev, sent, cut)] ||= { count: 0, tokens: 0 });
       slot.count += 1;
       slot.tokens += miss;
+      slot.usd = (slot.usd || 0) + priced.usdMiss;
     }
     // Срок кэша задаёт последняя запись: чтение продлевает его, не меняя.
     const ttl = u.cache_creation?.ephemeral_1h_input_tokens ? HOUR : u.cache_creation_input_tokens ? FIVE_MINUTES : prev?.ttl ?? FIVE_MINUTES;
@@ -361,9 +362,25 @@ const PARSER = JSON.stringify([
   PRICES,
 ]);
 
-// Сессия, запущенная по делу треда, — например, приёмщик, — не тред: её деньги и токены входят в сумму и столбцы хода, из
-// которого её запустили, а в данных хода лежат ещё и отдельной цифрой — с её моделью. Стол, срок кэша, промахи и число
-// запросов хода остаются его собственными. Журнала треда уже нет — его ходы живут в архиве, и деньги запуска там уже учтены.
+// Прибавить долю запуска к ходу или к другой доле: числа складываются, а причины промахов, вызовы инструментов и их входы —
+// по своим ключам.
+function addShare(to, s) {
+  if (s.totals) addTotals(to.totals, s.totals);
+  for (const k of ['usd', 'requests', 'missTokens']) if (s[k]) to[k] = (to[k] || 0) + s[k];
+  for (const k of ['missCauses', 'toolInputs']) {
+    for (const [name, slot] of Object.entries(s[k] || {})) {
+      const into = ((to[k] ||= {})[name] ||= {});
+      for (const [f, v] of Object.entries(slot)) into[f] = (into[f] || 0) + v;
+    }
+  }
+  for (const [name, n] of Object.entries(s.tools || {})) (to.tools ||= {})[name] = (to.tools[name] || 0) + n;
+  return to;
+}
+
+// Сессия, запущенная по делу треда, — например, приёмщик, — не тред: каждая её статья — деньги и токены, размышления, промахи
+// кэша с причинами, запросы, вызовы инструментов и их входы — входит в ход, из которого её запустили, а в данных хода лежит
+// ещё и отдельной долей с её моделью. Стол, срок кэша и цена входа хода остаются его собственными. Журнала треда уже нет — его
+// ходы живут в архиве, и запуск там уже учтён.
 function foldChildren(list, children) {
   const byId = new Map(list.map((t) => [t.id, t]));
   const kids = new Set();
@@ -375,12 +392,14 @@ function foldChildren(list, children) {
     if (!parent || !kid.requests) continue;
     const turn = parent.turns.find((x) => link.turn && x.uuid === link.turn) || parent.turns.filter((x) => x.at <= kid.firstAt).at(-1);
     if (!turn) continue;
-    const share = { ...kid.totals, requests: 0 };
-    addTotals(turn.totals, share);
-    addTotals(parent.totals, share);
-    turn.usd += kid.totals.usd;
-    const was = turn.children || { usd: 0, requests: 0, totals: emptyTotals() };
-    turn.children = { usd: was.usd + kid.totals.usd, requests: was.requests + kid.requests, model: kid.model, totals: addTotals(was.totals, share) };
+    const share = { usd: kid.totals.usd, requests: kid.requests, totals: { ...kid.totals } };
+    for (const x of kid.turns) addShare(share, { missTokens: x.missTokens, missCauses: x.missCauses, tools: x.tools, toolInputs: x.toolInputs });
+    addShare(turn, share);
+    addTotals(parent.totals, share.totals);
+    parent.requests += share.requests;
+    turn.children = addShare(turn.children || { usd: 0, requests: 0, missTokens: 0, totals: emptyTotals() }, share);
+    turn.children.model = kid.model;
+    turn.children.effort = kid.effort;
   }
   return kids;
 }

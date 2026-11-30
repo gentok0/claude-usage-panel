@@ -254,7 +254,7 @@ function cacheCell(turn, current) {
 }
 
 function shape(t, missTokens) {
-  const think = t.output ? (t.usdOutput * t.thinking) / t.output : 0;
+  const think = thinkingUsd(t);
   return {
     cacheRead: t.cacheRead, usdCacheRead: t.usdCacheRead,
     write: t.cacheWrite1h + t.cacheWrite5m, usdWrite: t.usdCacheWrite1h + t.usdCacheWrite5m,
@@ -262,11 +262,13 @@ function shape(t, missTokens) {
     thinking: t.thinking, usdThinking: think,
     input: t.input, usdInput: t.usdInput,
     missTokens: missTokens || 0,
-    missUsd: missUsdOf(t, missTokens),
+    missUsd: typeof t.usdMiss === 'number' ? t.usdMiss : missUsdOf(t, missTokens),
   };
 }
 
-// Цена промаха кэша — разница ставок записи и чтения, взятых из цен самого хода: у каждой модели своя.
+// Деньги размышлений и промаха сборщик считает в каждом запросе по ставкам его модели; у хода из старого архива их нет — там
+// средняя ставка хода.
+const thinkingUsd = (t) => (typeof t.usdThinking === 'number' ? t.usdThinking : t.output ? (t.usdOutput * t.thinking) / t.output : 0);
 function missUsdOf(t, missTokens) {
   const written = t.cacheWrite1h + t.cacheWrite5m;
   if (!missTokens || !written) return 0;
@@ -297,7 +299,7 @@ const MISS_REASONS = {
 function missTip(turn) {
   if (turn.missCauses) {
     const lines = Object.entries(turn.missCauses).sort((a, b) => b[1].tokens - a[1].tokens)
-      .map(([k, c]) => `${c.count} × ${MISS_CAUSES[k] || k} — ${usd(missUsdOf(turn.totals, c.tokens))}`);
+      .map(([k, c]) => `${c.count} × ${MISS_CAUSES[k] || k} — ${usd(c.usd ?? missUsdOf(turn.totals, c.tokens))}`);
     return ['промахи кэша в этом запросе:', ...lines].join('\n');
   }
   const reasons = turn.missReasons;

@@ -20,7 +20,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { cacheDir, emptyTotals, addTotals, fmtTokens, fmtUsd, missUsdOf, MISS_CAUSES, PRICES_CHECKED } from './usage-lib.mjs';
+import { cacheDir, emptyTotals, addTotals, fmtTokens, fmtUsd, missUsdOf, thinkingUsdOf, turnMissUsd, MISS_CAUSES, PRICES_CHECKED } from './usage-lib.mjs';
 import { readArchive, mergeThreads } from './archive.mjs';
 
 const argv = process.argv.slice(2);
@@ -69,8 +69,7 @@ function load() {
 }
 
 // Статьи в том же составе и с теми же именами, что в панели.
-function shape(t, missTokens, missUsd) {
-  const think = t.output ? (t.usdOutput * t.thinking) / t.output : 0;
+function shape(t, missTokens, missUsd, think = thinkingUsdOf(t)) {
   return {
     'чтение кеша': [t.cacheRead, t.usdCacheRead],
     'запись кеша': [t.cacheWrite1h + t.cacheWrite5m, t.usdCacheWrite1h + t.usdCacheWrite5m],
@@ -81,18 +80,22 @@ function shape(t, missTokens, missUsd) {
   };
 }
 
-const emptyBucket = () => ({ totals: emptyTotals(), missTokens: 0, missUsd: 0, causes: {}, usd: 0, turns: 0, requests: 0, tools: {},
+const emptyBucket = () => ({ totals: emptyTotals(), missTokens: 0, missUsd: 0, thinkUsd: 0, causes: {}, usd: 0, turns: 0, requests: 0, tools: {},
   inputs: { tokens: 0, usd: 0, rereadTokens: 0, rereadUsd: 0 } });
+
+// Числа и словари хода за вычетом доли запуска.
+const less = (a = {}, b = {}) => Object.fromEntries(Object.entries(a).map(([k, v]) => [k, typeof v === 'number' ? v - (b[k] || 0) : less(v, b[k])]));
 
 function bucketAdd(b, turn, tool) {
   addTotals(b.totals, turn.totals);
   b.missTokens += turn.missTokens || 0;
-  b.missUsd += missUsdOf(turn.totals, turn.missTokens || 0);
+  b.missUsd += turnMissUsd(turn.totals, turn.missTokens || 0);
+  b.thinkUsd += thinkingUsdOf(turn.totals);
   for (const [k, c] of Object.entries(turn.missCauses || {})) {
     const slot = (b.causes[k] ||= { count: 0, tokens: 0, usd: 0 });
     slot.count += c.count;
     slot.tokens += c.tokens;
-    slot.usd += missUsdOf(turn.totals, c.tokens);
+    slot.usd += c.usd ?? missUsdOf(turn.totals, c.tokens);
   }
   b.usd += turn.usd || 0;
   b.turns += 1;
@@ -129,9 +132,13 @@ for (const thread of data.threads) {
     else if (BY === 'project') keys = [thread.projectLabel || thread.project];
     else if (BY === 'day') keys = [dayKey(turn.at)];
     else if (BY === 'model' && turn.children?.model) {
-      // Запуск по делу треда — например, приёмщик — работал своей моделью: его доля хода идёт в её строку.
-      const kid = { totals: turn.children.totals, usd: turn.children.usd, requests: turn.children.requests };
-      const own = { ...turn, usd: turn.usd - kid.usd, totals: Object.fromEntries(Object.entries(turn.totals).map(([k, v]) => [k, v - (kid.totals[k] || 0)])) };
+      // Запуск по делу треда — например, приёмщик — работал своей моделью: его доля хода идёт в её строку. Ход, собранный до
+      // того, как сборщик стал прибавлять к нему промахи, запросы и инструменты запуска, держит их своими: у его доли нет missTokens.
+      const c = turn.children;
+      const summed = typeof c.missTokens === 'number';
+      const kid = { totals: c.totals, usd: c.usd, requests: c.requests, ...(summed ? { missTokens: c.missTokens, missCauses: c.missCauses, tools: c.tools, toolInputs: c.toolInputs } : {}) };
+      const own = { ...turn, usd: turn.usd - c.usd, totals: less(turn.totals, c.totals),
+        ...(summed ? { requests: turn.requests - c.requests, missTokens: turn.missTokens - c.missTokens, missCauses: less(turn.missCauses, c.missCauses), tools: less(turn.tools, c.tools), toolInputs: less(turn.toolInputs, c.toolInputs) } : {}) };
       for (const [model, part] of [[turn.model || thread.model, own], [turn.children.model, kid]]) {
         const k = (model || 'неизвестно').replace('claude-', '');
         if (!groups.has(k)) groups.set(k, emptyBucket());
@@ -219,7 +226,7 @@ if (INPUTS) {
     const withMiss = v.missTokens > 0 ? 1 : 0;
     console.log(`${pad(k, width)} ${padL(fmtTokens(v.missTokens), 13)} ${padL(fmtUsd(v.missUsd), 8)} ${padL(withMiss ? 'есть' : '—', 11)}`);
   }
-  console.log(`\nвсего перезаписано ${fmtTokens(grand.missTokens)} = ${fmtUsd(grand.missUsd)} (ставка записи минус ставка чтения модели хода)`);
+  console.log(`\nвсего перезаписано ${fmtTokens(grand.missTokens)} = ${fmtUsd(grand.missUsd)} (запись минус чтение по ставкам модели каждого запроса)`);
   // У ходов, собранных до разбора причин, причины нет: остаток назван отдельно, чтобы части сходились с целым.
   const causes = Object.entries(grand.causes).sort((a, b) => b[1].usd - a[1].usd);
   const rest = grand.missTokens - causes.reduce((s, [, c]) => s + c.tokens, 0);
@@ -230,11 +237,11 @@ if (INPUTS) {
   const articles = Object.keys(shape(emptyTotals(), 0));
   console.log(`${pad(BY, width)} ${padL('$', 9)} ${padL('ходов', 6)} ${articles.map((a) => padL(a, 15)).join('')}`);
   for (const [k, v] of shown) {
-    const s = shape(v.totals, v.missTokens, v.missUsd);
+    const s = shape(v.totals, v.missTokens, v.missUsd, v.thinkUsd);
     const cells = articles.map((a) => padL(`${fmtTokens(s[a][0])}/${fmtUsd(s[a][1])}`, 15)).join('');
     console.log(`${pad(k, width)} ${padL(fmtUsd(v.usd), 9)} ${padL(v.turns, 6)} ${cells}`);
   }
-  const gs = shape(grand.totals, grand.missTokens, grand.missUsd);
+  const gs = shape(grand.totals, grand.missTokens, grand.missUsd, grand.thinkUsd);
   console.log(`${pad('ИТОГО', width)} ${padL(fmtUsd(grand.usd), 9)} ${padL(grand.turns, 6)} ${articles.map((a) => padL(`${fmtTokens(gs[a][0])}/${fmtUsd(gs[a][1])}`, 15)).join('')}`);
 }
 
