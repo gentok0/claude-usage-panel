@@ -333,14 +333,15 @@ const gauge = (pct) => `<span class="gauge" style="--f:${Math.max(0, Math.min(10
 
 // Насколько был полон стол в этот момент. У строки запроса это показывает рост
 // треда снизу вверх; прочерк — только когда журнал не записал значение. У хода с
-// приёмщиком два стола, у каждого своё окно: исполнителя «И» и приёмщика «П».
+// приёмщиком два стола, у каждого своё окно: исполнителя «И» и приёмщика «П»; буква
+// «И» стоит и у одиночного стола, чтобы полосы всех строк начинались ровно.
 const fill = (table, limit) => {
   const pct = Math.round((table / limit) * 100);
   return `<span class="${pct >= 80 ? 'warn' : ''}">${gauge(pct)} ${tok(table)}/${tok(limit)}</span>`;
 };
 function tableCell(table, limitTokens, kid) {
   if (!table) return '<span class="col-table num">—</span>';
-  if (!kid || !kid.table) return `<span class="col-table muted">${fill(table, limitTokens)}</span>`;
+  if (!kid || !kid.table) return `<span class="col-table muted">И ${fill(table, limitTokens)}</span>`;
   return `<span class="col-table muted">И ${fill(table, limitTokens)}<br>П ${fill(kid.table, kid.compactAt || limitTokens)}</span>`;
 }
 
