@@ -341,7 +341,7 @@ const fill = (table, limit) => {
 };
 function tableCell(table, limitTokens, kid) {
   if (!table) return '<span class="col-table num">—</span>';
-  if (!kid || !kid.table) return `<span class="col-table muted">И ${fill(table, limitTokens)}</span>`;
+  if (!kid || kid.table == null) return `<span class="col-table muted">И ${fill(table, limitTokens)}</span>`;
   return `<span class="col-table muted">И ${fill(table, limitTokens)}<br>П ${fill(kid.table, kid.compactAt || limitTokens)}</span>`;
 }
 
@@ -562,8 +562,11 @@ function threadRows(t) {
   // Срок кэша — тоже состояние выборки, а цена входа — только нынешнего хода треда:
   // у старого хода из поиска она не значит ничего.
   const current = Boolean(top) && top.at === (freshTurn(t.turns) || {}).at;
-  // Стол приёмщика у строки треда — у последнего хода выборки, который он принимал: каждый ход он начинает заново.
-  const kidTop = (turns.find((x) => x.children && x.children.table) || {}).children;
+  // Стол приёмщика у строки треда — того же хода, что и стол исполнителя: с первым ответом исполнителя на новое сообщение
+  // это 0, пока приёмщик нового хода не ответил, а стол прошлого приёмщика остаётся в строке его хода.
+  const lastKid = (t.turns.slice().reverse().find((x) => x.children && x.children.table) || {}).children;
+  const kidTop = top && top.children && top.children.table ? top.children
+    : current && lastKid ? { table: 0, compactAt: lastKid.compactAt } : null;
   const run = runningAt(t);
 
   const head = `<div class="tr" data-id="${t.id}">
