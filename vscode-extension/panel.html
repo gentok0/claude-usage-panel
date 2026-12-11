@@ -211,6 +211,7 @@ let busy = new Set();
 let tickTimer = 0;
 
 const usd = (n) => '$' + (n >= 100 ? n.toFixed(0) : n >= 10 ? n.toFixed(1) : n.toFixed(2));
+const amount = (n, unknown, estimate) => (estimate && n ? '≈' : '') + (unknown ? (n ? `${usd(n)} + ?` : 'н/д') : usd(n));
 const tok = (n) => n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(n >= 1e5 ? 0 : 1) + 'K' : String(n);
 const p2 = (x) => String(x).padStart(2, '0');
 const when = (iso) => { const d = new Date(iso); return `${p2(d.getDate())}.${p2(d.getMonth() + 1)} ${p2(d.getHours())}:${p2(d.getMinutes())}`; };
@@ -236,16 +237,21 @@ function renderAlert(unpriced) {
   el.title = list.length
     ? `Нет в таблице цен: ${list.map(([m, n]) => `${m.replace('claude-', '')} — ${n} ${requestsWord(n)}`).join('; ')}. Команда найдёт ставки на странице цен и после вашего «да» запишет их.`
     : '';
+  if (state.source === 'opencode' && list.length) {
+    el.textContent = '⚠ Для части запросов цена неизвестна';
+    el.title = list.map(([name, count]) => `${name}: ${count} ${requestsWord(count)}`).join('; ');
+  }
 }
 
 const freshTurn = (turns) => turns.slice().reverse().find((x) => x.requests > 0);
-const cacheEnd = (turn) => new Date(turn.lastAt || turn.at).getTime() + 3600e3;
+const cacheEnd = (turn) => turn.cacheTtlMs === null ? NaN : new Date(turn.lastAt || turn.at).getTime() + (turn.cacheTtlMs ?? 3600e3);
 
 // Срок кэша висит всегда; жив ли он, говорит цена входа: чтение стола или его перезапись. В треде, где ход принимает
 // приёмщик, вход — ещё и его первый запрос: каждый ход он заново читает свои инструкции и разговор треда.
 function cacheCell(turn, current, kid) {
   if (!turn) return DASH;
   const end = cacheEnd(turn);
+  if (!Number.isFinite(end)) return DASH;
   const d = new Date(end);
   const time = `${p2(d.getHours())}:${p2(d.getMinutes())}`;
   const live = end > Date.now();
@@ -258,14 +264,17 @@ function cacheCell(turn, current, kid) {
     entry += part;
     tip.push(`+ приёмщик ${usd(part)}: инструкции ${tok(kid.prefix)} — ${warm ? 'из кэша' : 'запись'}, разговор треда ${tok(kid.history)} — запись`);
   }
-  return `<span class="muted" title="${esc(tip.join('\n'))}">${time}${entry == null ? '' : '/' + usd(entry)}</span>`;
+  const partial = own != null && turn.partialEntry && !kid;
+  if (partial) tip.push('Цена следующего запроса приёмщика неизвестна');
+  return `<span class="muted" title="${esc(tip.join('\n'))}">${time}${entry == null ? '' : '/' + usd(entry)}${partial ? ' + ?' : ''}</span>`;
 }
 
 function shape(t, missTokens) {
   const think = thinkingUsd(t);
   return {
     cacheRead: t.cacheRead, usdCacheRead: t.usdCacheRead,
-    write: t.cacheWrite1h + t.cacheWrite5m, usdWrite: t.usdCacheWrite1h + t.usdCacheWrite5m,
+    write: t.cacheWrite1h + t.cacheWrite5m + (t.cacheWriteUnknown || 0), usdWrite: t.usdCacheWrite1h + t.usdCacheWrite5m + (t.usdCacheWriteUnknown || 0),
+    unknownArticles: t.unknownArticles ? 1 : 0,
     answer: t.output - t.thinking, usdAnswer: t.usdOutput - think,
     thinking: t.thinking, usdThinking: think,
     input: t.input, usdInput: t.usdInput,
@@ -325,7 +334,7 @@ function articleCells(s, tip = '') {
     // Fresh input below the threshold is noise; its appearance is the signal.
     if (s[k] === 0 || (k === 'input' && s[k] <= INPUT_MIN)) return DASH;
     const missNote = k === 'write' && s.missUsd > 0 ? ` <span class="miss"${tip ? ` title="${esc(tip)}"` : ''}>пром ${usd(s.missUsd)}</span>` : '';
-    return `<span class="num ${s[m] === max ? 'top' : ''}"><b>${tok(s[k])}/${usd(s[m])}</b>${missNote}</span>`;
+    return `<span class="num ${s[m] === max && !s.unknownArticles ? 'top' : ''}"><b>${tok(s[k])}/${s.unknownArticles ? 'н/д' : usd(s[m])}</b>${missNote}</span>`;
   }).join('');
 }
 
@@ -336,6 +345,7 @@ const gauge = (pct) => `<span class="gauge" style="--f:${Math.max(0, Math.min(10
 // приёмщиком два стола, у каждого своё окно: исполнителя «И» и приёмщика «П»; буква
 // «И» стоит и у одиночного стола, чтобы полосы всех строк начинались ровно.
 const fill = (table, limit) => {
+  if (!limit) return `${tok(table)}/—`;
   const pct = Math.round((table / limit) * 100);
   return `<span class="${pct >= 80 ? 'warn' : ''}">${gauge(pct)} ${tok(table)}/${tok(limit)}</span>`;
 };
@@ -373,7 +383,7 @@ function selection(thread, since, q) {
     missTokens += x.missTokens || 0;
   }
   sum.missTokens = missTokens;
-  return { sum, usd: usdTotal, turns, matched: !q || titleHit || turns.length > 0 };
+  return { sum, usd: usdTotal, unknownPrice: turns.some(x => x.unknownPrice), estimate: turns.some(x => x.estimatedPrice), turns, matched: !q || titleHit || turns.length > 0 };
 }
 
 // A thread without a generated title is still recognisable by how it started.
@@ -419,7 +429,7 @@ function sumOf(list) {
     for (const k of Object.keys(acc)) acc[k] += t.window.sum[k] || 0;
     usd += t.window.usd;
   }
-  return { sum: acc, usd };
+  return { sum: acc, usd, unknownPrice: list.some(t => t.window.unknownPrice), estimate: list.some(t => t.window.estimate) };
 }
 
 // Итог в тех же колонках, что и строки выше: подпись, деньги, статьи. Дата, кеш,
@@ -429,7 +439,7 @@ function totalsRow(total, label, grand) {
   return `<div class="tot${grand ? ' grand' : ''}">
     <span></span>
     <span class="lbl">${esc(label)}</span>
-    <span class="sum">${usd(total.usd)}</span>
+    <span class="sum">${amount(total.usd, total.unknownPrice, total.estimate)}</span>
     ${DASH}${DASH}${DASH}
     ${articleCells(sum)}
     ${DASH}
@@ -468,7 +478,7 @@ function render() {
   const threads = sourceThreads()
     .map((t) => ({ ...t, window: selection(t, since, flat(query)) }))
     .filter((t) => t.window.matched)
-    .filter((t) => t.window.usd > 0)
+    .filter((t) => t.window.usd > 0 || (t.source === 'opencode' && t.window.turns.length > 0))
     .filter((t) => allProjects || t.project === state.current);
 
   showInput = threads.some((t) => t.window.sum.input > INPUT_MIN
@@ -557,7 +567,7 @@ function threadRows(t) {
   // стола, ни цены, и строка треда показывала бы по нему прочерк.
   const top = turns.find((x) => x.requests > 0) || turns[0];
   const at = top ? top.at : t.lastAt;
-  const limitTokens = (top && top.compactAt) || t.compactAt || t.contextSize;
+  const limitTokens = t.source === 'opencode' ? top?.compactAt : (top && top.compactAt) || t.compactAt || t.contextSize;
   const tableNow = top ? top.table : t.table;
   // Срок кэша — тоже состояние выборки, а цена входа — только нынешнего хода треда:
   // у старого хода из поиска она не значит ничего.
@@ -569,10 +579,10 @@ function threadRows(t) {
     : current && lastKid ? { table: 0, compactAt: lastKid.compactAt } : null;
   const run = runningAt(t);
 
-  const head = `<div class="tr" data-id="${t.id}">
+  const head = `<div class="tr" data-id="${esc(t.id)}">
     <span class="caret muted">${isOpen ? '▾' : '▸'}</span>
     <span class="name" title="${esc(threadName(t))}">${run ? SPIN : ''}${esc(threadName(t))}</span>
-    <span class="sum">${usd(t.window.usd)}</span>
+    <span class="sum">${amount(t.window.usd, t.window.unknownPrice, t.window.estimate)}</span>
     ${run ? going(run) : `<span class="muted">${when(at)}</span>`}
     ${cacheCell(top, current, t.childEntry)}
     ${DASH}
@@ -593,24 +603,24 @@ function threadRows(t) {
     // сообщениям посреди хода, с их временем. Клик открывает файл во вкладке VS Code.
     const files = [...(x.files || []).map((f) => ({ ...f, mark: '' })), ...later.flatMap((f) => f.files.map((a) => ({ ...a, mark: f.mark })))];
     const attached = files.length
-      ? `<span class="qa">${files.map((f) => `<a data-open="${esc(f.path)}">${kindOf(f.media)} · ${esc(f.path)}</a>${f.mark ? ` <span class="qf">${esc(f.mark)}</span>` : ''}`).join('\n')}</span>\n\n`
+      ? `<span class="qa">${files.map((f) => `<a data-open="${esc(f.path)}">${kindOf(f.media)} · ${esc(f.label || f.path)}</a>${f.mark ? ` <span class="qf">${esc(f.mark)}</span>` : ''}`).join('\n')}</span>\n\n`
       : '';
     const body = attached + esc(x.full || x.text) + later.map((f) => `\n\n<span class="qf">${esc(f.mark)}</span>\n${esc(f.text)}`).join('');
     return `<div class="qr ${i === 0 ? 'first' : ''}">
     <span></span>
     <span class="name${shown ? ' open' : ''}" data-turn="${esc(key)}"${tip}><span class="clip">${x.at === run ? SPIN : ''}${esc(x.text)}</span></span>
-    <span class="sum">${usd(x.usd)}</span>
+    <span class="sum">${amount(x.usd, x.unknownPrice, x.estimatedPrice)}</span>
     ${x.at === run ? going(run) : `<span class="muted">${when(x.at)}</span>`}
     ${DASH}
     <span class="muted">И: ${who(x)}${x.children ? `<br>П: ${who(x.children)}` : ''}</span>
     ${articleCells(shape(x.totals, x.missTokens), missTip(x))}
     ${payCell([x])}
-    ${tableCell(x.table, x.compactAt || limitTokens, x.children)}
+     ${tableCell(x.table, t.source === 'opencode' ? x.compactAt : x.compactAt || limitTokens, x.children)}
   </div>` + (shown ? `<div class="qt">${body}</div>` : '');
   }).join('');
 
   const more = turns.length > limit
-    ? `<div class="more"><button data-expand="${t.id}">показать все запросы (${turns.length})</button></div>` : '';
+    ? `<div class="more"><button data-expand="${esc(t.id)}">показать все запросы (${turns.length})</button></div>` : '';
   return head + rows + more;
 }
 
@@ -646,6 +656,10 @@ document.addEventListener('click', (e) => {
 
 window.addEventListener('message', (e) => {
   const m = e.data;
+  if (m && m.kind === 'source') {
+    state = { threads: [] }; archive = null; archiveAsked = false; merged = null; busy = new Set();
+    render(); return;
+  }
   if (m && m.kind === 'busy') { busy = new Set(m.ids || []); refresh(); return; }
   if (m && m.kind === 'archive') archive = m.threads || [];
   else state = (m && m.kind === 'live' ? m.data : m) || { threads: [] };

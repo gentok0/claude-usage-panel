@@ -1,0 +1,182 @@
+const { Command, Plugin, Slot } = require('@opencode/plugin/gui');
+const { createSignal, createEffect, onCleanup } = require('solid-js');
+const { sources } = require('./sources.cjs');
+const { markup, mount } = require('./renderer.cjs'); // generated from the existing panel.html at build time
+
+// The table looks as it does in VS Code: Light Modern and Dark Modern colours and
+// VS Code's default editor font for the system, 13px.
+const THEMES = {
+  light: { foreground: '#3B3B3B', descriptionForeground: '#717171', 'panel-background': '#F8F8F8', 'editor-background': '#FFFFFF',
+    'dropdown-background': '#FFFFFF', 'dropdown-border': '#CECECE', 'textLink-foreground': '#005FB8', 'list-hoverBackground': '#F2F2F2',
+    'charts-blue': '#1a85ff', 'charts-orange': '#BF8803', 'charts-red': '#E51400' },
+  dark: { foreground: '#CCCCCC', descriptionForeground: '#9D9D9D', 'panel-background': '#181818', 'editor-background': '#1F1F1F',
+    'dropdown-background': '#313131', 'dropdown-border': '#3C3C3C', 'textLink-foreground': '#4daafc', 'list-hoverBackground': '#2A2D2E',
+    'charts-blue': '#3794FF', 'charts-orange': '#D18616', 'charts-red': '#F14C4C' },
+};
+const FONTS = { macos: "Menlo, Monaco, 'Courier New', monospace", windows: "Consolas, 'Courier New', monospace",
+  linux: "'Droid Sans Mono', 'monospace', monospace" };
+
+// OpenCode starts this part afresh on each new revision of the plugin, as when a thread of another
+// project opens: whether the table is open and its filters live in the window's session storage.
+function remembered(name, fallback) {
+  try { const value = sessionStorage.getItem(`claude-usage-panel.${name}`); return value === null ? fallback : JSON.parse(value); }
+  catch { return fallback; }
+}
+function remember(name, value) {
+  try { sessionStorage.setItem(`claude-usage-panel.${name}`, JSON.stringify(value)); } catch {}
+}
+
+module.exports = Plugin.define({
+  setup(ctx) {
+    const [opened, setOpened] = createSignal(remembered('opened', false));
+    const toggle = () => setOpened(value => { remember('opened', !value); return !value; });
+    ctx.add(Command, () => ({ id: 'toggle', title: 'Показать / скрыть расход', group: 'Расход',
+      section: 'general', bind: 'mod+alt+u', run: toggle }));
+    ctx.add(Slot, { at: 'window.bottom', render() {
+      const container = document.createElement('section');
+      const button = document.createElement('button');
+      const error = document.createElement('div');
+      error.setAttribute('role', 'status');
+      const frame = document.createElement('iframe');
+      const preview = document.createElement('div');
+      preview.hidden = true;
+      button.type = 'button';
+      button.onclick = toggle;
+      frame.title = 'Расход по проектам и тредам';
+      frame.setAttribute('sandbox', 'allow-same-origin');
+      frame.style.cssText = 'display:block;border:0;width:100%;height:34vh;min-height:120px;resize:vertical';
+      container.append(button, error, preview, frame);
+      let disposed = false, drawing = false, dirty = false, ready = false;
+      let data, currentClient, unsubscribe, timer, objectURL;
+      function closePreview() {
+        preview.replaceChildren();
+        preview.hidden = true;
+        if (objectURL) URL.revokeObjectURL(objectURL);
+        objectURL = undefined;
+      }
+      function openPreview(file) {
+        closePreview();
+        if (disposed) return;
+        const bytes = Uint8Array.from(atob(file.data), c => c.charCodeAt(0));
+        const close = document.createElement('button');
+        close.type = 'button'; close.textContent = `Закрыть вложение · ${file.name}`; close.onclick = closePreview;
+        preview.append(close);
+        let content;
+        const previewable = ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'application/pdf'].includes(file.mime);
+        objectURL = URL.createObjectURL(new Blob([bytes], { type: previewable ? file.mime : 'application/octet-stream' }));
+        const download = document.createElement('a');
+        download.href = objectURL; download.download = file.name; download.textContent = 'Сохранить файл';
+        preview.append(' · ', download);
+        if (previewable) {
+          content = document.createElement(file.mime === 'application/pdf' ? 'iframe' : 'img');
+          if (file.mime === 'application/pdf') content.setAttribute('sandbox', '');
+          content.src = objectURL;
+        } else {
+          content = document.createElement('pre');
+          content.textContent = new TextDecoder().decode(bytes);
+        }
+        content.style.cssText = 'display:block;max-height:30vh;max-width:100%;overflow:auto';
+        preview.append(content); preview.hidden = false;
+      }
+      const post = message => {
+        if (ready && !disposed) frame.contentWindow.dispatchEvent(new MessageEvent('message', { data: message }));
+      };
+      const status = e => { if (!disposed) error.textContent = `Расход: ${e.message}`; };
+      const selectedClient = () => ctx.sessions.current()?.server.client ?? ctx.client;
+      const font = FONTS[ctx.desktop?.os] ?? FONTS.macos;
+      const theme = () => {
+        const dark = ctx.appearance.mode() === 'dark';
+        const colors = THEMES[dark ? 'dark' : 'light'];
+        // The title sits above the table, with the table's own left edge, font and colours.
+        container.style.cssText = `background:${colors['panel-background']}`;
+        button.style.cssText = `display:block;padding:8px 10px 2px;border:0;background:none;cursor:pointer;color:${colors.foreground};font:700 13px ${font}`;
+        const style = frame.contentDocument?.documentElement?.style;
+        if (!style) return;
+        for (const [key, value] of Object.entries({ ...colors, 'editor-font-family': font, 'editor-font-size': '13px' })) {
+          style.setProperty('--vscode-' + key, value);
+        }
+        style.colorScheme = dark ? 'dark' : 'light';
+        frame.contentDocument.body?.classList.toggle('vscode-dark', dark);
+      };
+      const refresh = async () => {
+        if (!ready || disposed || !opened()) return;
+        if (drawing) { dirty = true; return; }
+        drawing = true;
+        try {
+          do {
+            dirty = false;
+            const client = selectedClient();
+            if (client !== currentClient) {
+              unsubscribe?.();
+              data = sources(client, ctx.desktop?.os === 'linux');
+              currentClient = client;
+              unsubscribe = data.onUpdate(refresh);
+              closePreview();
+              post({ kind: 'source' });
+            }
+            const current = ctx.sessions.current();
+            const directory = current?.directory;
+            const value = await data.snapshot(directory);
+            if (disposed || !opened()) return;
+            if (client !== selectedClient() || current?.key !== ctx.sessions.current()?.key || directory !== ctx.sessions.current()?.directory) { dirty = true; continue; }
+            post({ kind: 'live', data: value.data });
+            post({ kind: 'busy', ids: value.ids });
+            error.textContent = '';
+          } while (dirty);
+        } catch (e) { status(e); }
+        finally { drawing = false; }
+      };
+      frame.onload = () => {
+        if (disposed) return;
+        const win = frame.contentWindow;
+        ready = true;
+        theme();
+        mount(win, win.document, () => ({ postMessage: async message => {
+          try {
+            if (message === 'ready') { await refresh(); return; }
+            const source = data;
+            const current = () => source === data && currentClient === selectedClient() && opened() && !disposed;
+            if (message === 'archive' && source) {
+              const threads = await source.archived();
+              if (current()) post({ kind: 'archive', threads });
+            }
+            if (message?.kind === 'open' && source) {
+              const file = await source.attachment(message.path);
+              if (current()) openPreview(file);
+            }
+          } catch (e) { status(e); }
+        } }), win.setTimeout.bind(win), win.clearTimeout.bind(win));
+        const controls = ['scope', 'period', 'search'].map(id => win.document.getElementById(id)).filter(Boolean);
+        const filters = remembered('filters', {});
+        for (const control of controls) {
+          const event = control.id === 'search' ? 'input' : 'change';
+          if (typeof filters[control.id] === 'string' && filters[control.id] !== control.value) {
+            control.value = filters[control.id];
+            control.dispatchEvent(new win.Event(event, { bubbles: true }));
+          }
+          control.addEventListener(event, () => remember('filters', Object.fromEntries(controls.map(c => [c.id, c.value]))));
+        }
+      };
+      // The frame itself runs no scripts. Its trusted, bundled renderer gets
+      // the frame's document; no conversation data is embedded in HTML.
+      frame.srcdoc = markup;
+      createEffect(() => {
+        const shown = opened();
+        ctx.sessions.current()?.directory;
+        selectedClient();
+        theme();
+        button.textContent = shown ? 'Расход ▾' : 'Расход ▴';
+        button.setAttribute('aria-expanded', String(shown));
+        frame.style.display = shown ? 'block' : 'none';
+        error.hidden = !shown;
+        clearInterval(timer);
+        if (shown) {
+          void refresh();
+          timer = setInterval(refresh, 3000); // recover missed events and service restarts
+        } else { closePreview(); unsubscribe?.(); unsubscribe = undefined; currentClient = undefined; }
+      });
+      onCleanup(() => { disposed = true; clearInterval(timer); closePreview(); unsubscribe?.(); });
+      return container;
+    } });
+  },
+});

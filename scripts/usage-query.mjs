@@ -61,6 +61,8 @@ function windowBounds() {
 }
 
 function load() {
+  if (has('--snapshot-stdin')) return JSON.parse(fs.readFileSync(0, 'utf8'));
+  if (process.env.OPENCODE_JUDGE_ACTIVE) throw new Error('Для OpenCode используй usage_report: окно и архив счётчика Claude Code не являются всей историей.');
   let live = { threads: [], current: '', currentLabel: '' };
   try { live = JSON.parse(fs.readFileSync(path.join(cacheDir(), 'dashboard.json'), 'utf8')); } catch { /* нет окна */ }
   let archive = [];
@@ -72,7 +74,7 @@ function load() {
 function shape(t, missTokens, missUsd, think = thinkingUsdOf(t)) {
   return {
     'чтение кеша': [t.cacheRead, t.usdCacheRead],
-    'запись кеша': [t.cacheWrite1h + t.cacheWrite5m, t.usdCacheWrite1h + t.usdCacheWrite5m],
+    'запись кеша': [t.cacheWrite1h + t.cacheWrite5m + (t.cacheWriteUnknown ?? 0), t.usdCacheWrite1h + t.usdCacheWrite5m + (t.usdCacheWriteUnknown ?? 0)],
     генерация: [t.output - t.thinking, t.usdOutput - think],
     размышления: [t.thinking, think],
     'свежий вход': [t.input, t.usdInput],
@@ -80,7 +82,7 @@ function shape(t, missTokens, missUsd, think = thinkingUsdOf(t)) {
   };
 }
 
-const emptyBucket = () => ({ totals: emptyTotals(), missTokens: 0, missUsd: 0, thinkUsd: 0, causes: {}, usd: 0, turns: 0, requests: 0, tools: {},
+const emptyBucket = () => ({ totals: { ...emptyTotals(), cacheWriteUnknown: 0, usdCacheWriteUnknown: 0 }, missTokens: 0, missUsd: 0, thinkUsd: 0, causes: {}, usd: 0, turns: 0, requests: 0, tools: {},
   inputs: { tokens: 0, usd: 0, rereadTokens: 0, rereadUsd: 0 } });
 
 // Числа и словари хода за вычетом доли запуска.
@@ -135,10 +137,10 @@ for (const thread of data.threads) {
       // Запуск по делу треда — например, приёмщик — работал своей моделью: его доля хода идёт в её строку. Ход, собранный до
       // того, как сборщик стал прибавлять к нему промахи, запросы и инструменты запуска, держит их своими: у его доли нет missTokens.
       const c = turn.children;
-      const summed = typeof c.missTokens === 'number';
+      const summed = typeof c.missTokens === 'number' || thread.source === 'opencode';
       const kid = { totals: c.totals, usd: c.usd, requests: c.requests, ...(summed ? { missTokens: c.missTokens, missCauses: c.missCauses, tools: c.tools, toolInputs: c.toolInputs } : {}) };
       const own = { ...turn, usd: turn.usd - c.usd, totals: less(turn.totals, c.totals),
-        ...(summed ? { requests: turn.requests - c.requests, missTokens: turn.missTokens - c.missTokens, missCauses: less(turn.missCauses, c.missCauses), tools: less(turn.tools, c.tools), toolInputs: less(turn.toolInputs, c.toolInputs) } : {}) };
+        ...(summed ? { requests: turn.requests - c.requests, missTokens: (turn.missTokens ?? 0) - (c.missTokens ?? 0), missCauses: less(turn.missCauses, c.missCauses), tools: less(turn.tools, c.tools), toolInputs: less(turn.toolInputs, c.toolInputs) } : {}) };
       for (const [model, part] of [[turn.model || thread.model, own], [turn.children.model, kid]]) {
         const k = (model || 'неизвестно').replace('claude-', '');
         if (!groups.has(k)) groups.set(k, emptyBucket());

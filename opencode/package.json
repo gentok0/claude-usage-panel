@@ -1,0 +1,9 @@
+{
+  "name": "claude-usage-panel-opencode",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./index.mjs",
+    "./gui-experimental": "./gui-experimental.cjs"
+  }
+}
