@@ -50,6 +50,11 @@
       max-content var(--w-name) repeat(9, max-content) max-content;
   }
   .rows.with-input { grid-template-columns: max-content var(--w-name) repeat(10, max-content) max-content; }
+  /* OpenCode gives the panel the whole bottom of its window: the table spans it, and the spare room
+     goes to the thread name, the one column that may be cut. */
+  body.fill-width .rows { width: 100%; min-width: min-content;
+    grid-template-columns: max-content minmax(var(--w-name), 1fr) repeat(9, max-content) max-content; }
+  body.fill-width .rows.with-input { grid-template-columns: max-content minmax(var(--w-name), 1fr) repeat(10, max-content) max-content; }
 
   /* Cells sit inside the rows, and a row with display:contents passes on nothing
      but inherited properties — so padding and borders belong to the cells. Cells

@@ -9,20 +9,23 @@ const articles = ['input', 'cacheRead', 'cacheWrite1h', 'cacheWrite5m', 'cacheWr
 const totals = () => Object.fromEntries(articles.map(k => [k, 0]));
 const add = (a, b) => { for (const k of articles) a[k] += b[k] ?? 0; };
 
-// API-equivalent Standard USD, not a ChatGPT subscription debit. Rates and the
-// long-context threshold: https://developers.openai.com/api/docs/models/gpt-6.2-astra .
+// API-equivalent Standard USD, not a ChatGPT subscription debit. Rates and the long-context threshold, the same
+// for both: https://developers.openai.com/api/docs/models/gpt-6.2-astra , …/gpt-6.3-astra .
 // Without a TTL breakdown its separately reported writes cannot be priced this way.
 const astra = [
   { input: 8, output: 40, cache: { read: 0.4, write: 0 } },
   { tier: { type: 'context', size: 272000 }, input: 16, output: 60, cache: { read: 0.8, write: 0 } },
 ];
+const astraModels = new Set(['openai/gpt-6.2-astra', 'openai/gpt-6.3-astra']);
+// How long a provider keeps the prompt cached when its receipt does not say: the user's figure for every calculation.
+const cacheLife = { openai: 30 * 60e3, 'claude-agent': 60 * 60e3, anthropic: 60 * 60e3 };
 
 function price(receipt, model, overrides) {
   const u = receipt.tokens;
   const input = u.input + u.cache.read + u.cache.write;
   const key = modelKey(receipt.model);
   const standard = !receipt.serviceTier || ['default', 'standard'].includes(receipt.serviceTier);
-  const equivalent = key === 'openai/gpt-6.2-astra' && !u.cache.write && standard ? astra : [];
+  const equivalent = astraModels.has(key) && !u.cache.write && standard ? astra : [];
   const catalog = receipt.rates?.length ? receipt.rates : model?.cost;
   const published = standard && catalog?.some(r => r.input > 0 || r.output > 0 || r.cache?.read > 0 || r.cache?.write > 0);
   const configured = overrides[key] ?? (published ? catalog : equivalent);
@@ -57,7 +60,7 @@ function price(receipt, model, overrides) {
   const different = Number.isFinite(receipt.cost) && receipt.cost > 0 && Math.abs(receipt.cost - t.usd) > 1e-8;
   if (different) t.usd = receipt.cost;
   const known = Boolean(tier || detailed);
-  return { t, input, estimate: known && !(receipt.cost > 0) && t.usd > 0,
+  return { t, input, tier: detailed ? undefined : tier, estimate: known && !(receipt.cost > 0) && t.usd > 0,
     totalUnknown: !known && !(receipt.cost > 0), articlesUnknown: !known || different };
 }
 
@@ -107,10 +110,14 @@ function projectSession(info, messages, extra, { cutoff = 0, rates = {}, models 
           const ttl = d?.one === u.cache.write ? 3600000 : d?.five === u.cache.write ? 300000 : null;
           cacheWindows.set(key, ttl);
         }
-        actor.cacheTtlMs = cacheWindows.get(key) ?? null;
+        actor.cacheTtlMs = cacheWindows.get(key) ?? cacheLife[receipt.model.providerID] ?? null;
         if (actor.cacheTtlMs && d?.rates && !rates[name]) {
           actor.entryLive = priced.input * d.rates.read / 1e6;
           actor.entryCold = priced.input * (actor.cacheTtlMs === 3600000 ? d.rates.w1h : d.rates.w5m) / 1e6;
+        } else if (actor.cacheTtlMs && priced.tier && !priced.tier.cache.write) {
+          // Without a cache write rate a cold entry pays the table at the input rate.
+          actor.entryLive = priced.input * priced.tier.cache.read / 1e6;
+          actor.entryCold = priced.input * priced.tier.input / 1e6;
         } else { delete actor.entryLive; delete actor.entryCold; }
       }
     }

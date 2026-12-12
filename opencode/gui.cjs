@@ -97,6 +97,7 @@ module.exports = Plugin.define({
         }
         style.colorScheme = dark ? 'dark' : 'light';
         frame.contentDocument.body?.classList.toggle('vscode-dark', dark);
+        frame.contentDocument.body?.classList.add('fill-width');
       };
       const refresh = async () => {
         if (!ready || disposed || !opened()) return;
@@ -157,6 +158,17 @@ module.exports = Plugin.define({
           control.addEventListener(event, () => remember('filters', Object.fromEntries(controls.map(c => [c.id, c.value]))));
         }
       };
+      // The judge's executor pill asks to see its thread: the panel opens with the thread found by its title.
+      const showThread = event => {
+        if (typeof event.detail?.search !== 'string') return;
+        remember('filters', { ...remembered('filters', {}), search: event.detail.search });
+        if (!opened()) toggle();
+        const search = ready && frame.contentDocument?.getElementById('search');
+        if (!search) return;
+        search.value = event.detail.search;
+        search.dispatchEvent(new frame.contentWindow.Event('input', { bubbles: true }));
+      };
+      window.addEventListener('claude-usage-panel:show', showThread);
       // The frame itself runs no scripts. Its trusted, bundled renderer gets
       // the frame's document; no conversation data is embedded in HTML.
       frame.srcdoc = markup;
@@ -175,7 +187,7 @@ module.exports = Plugin.define({
           timer = setInterval(refresh, 3000); // recover missed events and service restarts
         } else { closePreview(); unsubscribe?.(); unsubscribe = undefined; currentClient = undefined; }
       });
-      onCleanup(() => { disposed = true; clearInterval(timer); closePreview(); unsubscribe?.(); });
+      onCleanup(() => { disposed = true; clearInterval(timer); closePreview(); unsubscribe?.(); window.removeEventListener('claude-usage-panel:show', showThread); });
       return container;
     } });
   },

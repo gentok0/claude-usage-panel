@@ -64,12 +64,14 @@ var require_data = __commonJS((exports2, module2) => {
     { input: 8, output: 40, cache: { read: 0.4, write: 0 } },
     { tier: { type: "context", size: 272000 }, input: 16, output: 60, cache: { read: 0.8, write: 0 } }
   ];
+  var astraModels = new Set(["openai/gpt-6.2-astra", "openai/gpt-6.3-astra"]);
+  var cacheLife = { openai: 30 * 60000, "claude-agent": 60 * 60000, anthropic: 60 * 60000 };
   function price(receipt, model, overrides) {
     const u = receipt.tokens;
     const input = u.input + u.cache.read + u.cache.write;
     const key = modelKey(receipt.model);
     const standard = !receipt.serviceTier || ["default", "standard"].includes(receipt.serviceTier);
-    const equivalent = key === "openai/gpt-6.2-astra" && !u.cache.write && standard ? astra : [];
+    const equivalent = astraModels.has(key) && !u.cache.write && standard ? astra : [];
     const catalog = receipt.rates?.length ? receipt.rates : model?.cost;
     const published = standard && catalog?.some((r) => r.input > 0 || r.output > 0 || r.cache?.read > 0 || r.cache?.write > 0);
     const configured = overrides[key] ?? (published ? catalog : equivalent);
@@ -117,12 +119,13 @@ var require_data = __commonJS((exports2, module2) => {
     return {
       t,
       input,
+      tier: detailed ? undefined : tier,
       estimate: known && !(receipt.cost > 0) && t.usd > 0,
       totalUnknown: !known && !(receipt.cost > 0),
       articlesUnknown: !known || different
     };
   }
-  function projectSession(info, messages, extra, { cutoff = 0, rates = {}, models = new Map, window, measuredMessage, details = {} } = {}) {
+  function projectSession(info, messages, extra, { cutoff = 0, rates = {}, models = new Map, window: window2, measuredMessage, details = {} } = {}) {
     const turns = [], owners = new Map, seen = new Set, unpriced = {}, cacheWindows = new Map;
     let turn, idle = true;
     const filesOf = (m) => (m.files ?? []).map((f, index) => ({
@@ -191,10 +194,13 @@ var require_data = __commonJS((exports2, module2) => {
             const ttl = d?.one === u.cache.write ? 3600000 : d?.five === u.cache.write ? 300000 : null;
             cacheWindows.set(key2, ttl);
           }
-          actor.cacheTtlMs = cacheWindows.get(key2) ?? null;
+          actor.cacheTtlMs = cacheWindows.get(key2) ?? cacheLife[receipt.model.providerID] ?? null;
           if (actor.cacheTtlMs && d?.rates && !rates[name]) {
             actor.entryLive = priced.input * d.rates.read / 1e6;
             actor.entryCold = priced.input * (actor.cacheTtlMs === 3600000 ? d.rates.w1h : d.rates.w5m) / 1e6;
+          } else if (actor.cacheTtlMs && priced.tier && !priced.tier.cache.write) {
+            actor.entryLive = priced.input * priced.tier.cache.read / 1e6;
+            actor.entryCold = priced.input * priced.tier.input / 1e6;
           } else {
             delete actor.entryLive;
             delete actor.entryCold;
@@ -231,7 +237,7 @@ var require_data = __commonJS((exports2, module2) => {
       const at = m.time.completed ?? m.time.created;
       if (!turn && at >= cutoff)
         turn = open({ id: m.id, text: "Служебный запрос OpenCode", time: m.time });
-      const currentWindow = m.id === measuredMessage && modelKey(window?.model) === modelKey(m.model) ? window : null;
+      const currentWindow = m.id === measuredMessage && modelKey(window2?.model) === modelKey(m.model) ? window2 : null;
       apply(turn, {
         id: m.id,
         sessionID: info.id,
@@ -439,6 +445,11 @@ var require_renderer = __commonJS((exports2) => {
       max-content var(--w-name) repeat(9, max-content) max-content;
   }
   .rows.with-input { grid-template-columns: max-content var(--w-name) repeat(10, max-content) max-content; }
+  /* OpenCode gives the panel the whole bottom of its window: the table spans it, and the spare room
+     goes to the thread name, the one column that may be cut. */
+  body.fill-width .rows { width: 100%; min-width: min-content;
+    grid-template-columns: max-content minmax(var(--w-name), 1fr) repeat(9, max-content) max-content; }
+  body.fill-width .rows.with-input { grid-template-columns: max-content minmax(var(--w-name), 1fr) repeat(10, max-content) max-content; }
 
   /* Cells sit inside the rows, and a row with display:contents passes on nothing
      but inherited properties — so padding and borders belong to the cells. Cells
@@ -561,7 +572,7 @@ var require_renderer = __commonJS((exports2) => {
 </body>
 </html>
 `;
-  exports2.mount = function(window, document2, acquireVsCodeApi, setTimeout, clearTimeout) {
+  exports2.mount = function(window2, document2, acquireVsCodeApi, setTimeout, clearTimeout) {
     const vscode = acquireVsCodeApi();
     const PERIODS = [["сегодня", 1], ["вчера и сегодня", 2], ["7 дней", 7], ["30 дней", 30], ["всё время", 0]];
     function windowStart(days) {
@@ -988,7 +999,7 @@ ${esc(f.text)}`).join("");
       }
       const cap = e.target.closest(".name[data-turn]");
       if (cap) {
-        if (!String(window.getSelection())) {
+        if (!String(window2.getSelection())) {
           const key = cap.dataset.turn;
           if (openText.has(key))
             openText.delete(key);
@@ -1008,7 +1019,7 @@ ${esc(f.text)}`).join("");
         render();
       }
     });
-    window.addEventListener("message", (e) => {
+    window2.addEventListener("message", (e) => {
       const m = e.data;
       if (m && m.kind === "source") {
         state = { threads: [] };
@@ -1179,6 +1190,7 @@ module.exports = Plugin.define({
         }
         style.colorScheme = dark ? "dark" : "light";
         frame.contentDocument.body?.classList.toggle("vscode-dark", dark);
+        frame.contentDocument.body?.classList.add("fill-width");
       };
       const refresh = async () => {
         if (!ready || disposed || !opened())
@@ -1258,6 +1270,19 @@ module.exports = Plugin.define({
           control.addEventListener(event, () => remember("filters", Object.fromEntries(controls.map((c) => [c.id, c.value]))));
         }
       };
+      const showThread = (event) => {
+        if (typeof event.detail?.search !== "string")
+          return;
+        remember("filters", { ...remembered("filters", {}), search: event.detail.search });
+        if (!opened())
+          toggle();
+        const search = ready && frame.contentDocument?.getElementById("search");
+        if (!search)
+          return;
+        search.value = event.detail.search;
+        search.dispatchEvent(new frame.contentWindow.Event("input", { bubbles: true }));
+      };
+      window.addEventListener("claude-usage-panel:show", showThread);
       frame.srcdoc = markup;
       createEffect(() => {
         const shown = opened();
@@ -1284,6 +1309,7 @@ module.exports = Plugin.define({
         clearInterval(timer);
         closePreview();
         unsubscribe?.();
+        window.removeEventListener("claude-usage-panel:show", showThread);
       });
       return container;
     } });
