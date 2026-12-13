@@ -126,7 +126,7 @@ var require_data = __commonJS((exports2, module2) => {
     };
   }
   function projectSession(info, messages, extra, { cutoff = 0, rates = {}, models = new Map, window: window2, measuredMessage, details = {} } = {}) {
-    const turns = [], owners = new Map, seen = new Set, unpriced = {}, cacheWindows = new Map;
+    const turns = [], owners = new Map, seen = new Set, unpriced = {}, cacheWindows = new Map, reviews = new Map;
     let turn, idle = true;
     const filesOf = (m) => (m.files ?? []).map((f, index) => ({
       path: `opencode-attachment:${encodeURIComponent(info.id)}:${encodeURIComponent(m.id)}:${index}`,
@@ -168,6 +168,14 @@ var require_data = __commonJS((exports2, module2) => {
       if (receipt.role === "reviewer") {
         actor = owner.children ??= { totals: totals(), usd: 0, requests: 0, tools: {} };
         owner.partialEntry = true;
+        const first = reviews.get(receipt.sessionID);
+        if (!first || receipt.at < first.at)
+          reviews.set(receipt.sessionID, {
+            at: receipt.at,
+            tokens: priced.input,
+            known: !priced.totalUnknown,
+            usd: priced.t.usdInput + priced.t.usdCacheRead + priced.t.usdCacheWrite1h + priced.t.usdCacheWrite5m + priced.t.usdCacheWriteUnknown
+          });
       }
       for (const dest of new Set([owner, actor])) {
         add(dest.totals, priced.t);
@@ -261,6 +269,8 @@ var require_data = __commonJS((exports2, module2) => {
     for (const t of visible)
       add(total, t.totals);
     const dir = info.location.directory;
+    const review = [...reviews.values()].sort((a, b) => b.at - a.at)[0];
+    const childEntry = review?.known ? { prefix: 0, history: review.tokens, until: null, warm: review.usd, cold: review.usd, fresh: true } : undefined;
     return { thread: {
       source: "opencode",
       id: info.id,
@@ -275,7 +285,8 @@ var require_data = __commonJS((exports2, module2) => {
       turns: visible,
       totals: total,
       usd: total.usd,
-      requests: total.requests
+      requests: total.requests,
+      ...childEntry ? { childEntry } : {}
     }, unpriced };
   }
   module2.exports = { projectSession, modelKey, pathKey, projectName };
@@ -654,7 +665,7 @@ var require_renderer = __commonJS((exports2) => {
         const warm = new Date(kid.until).getTime() > Date.now();
         const part = warm ? kid.warm : kid.cold;
         entry += part;
-        tip.push(`+ приёмщик ${usd(part)}: инструкции ${tok(kid.prefix)} — ${warm ? "из кэша" : "запись"}, разговор треда ${tok(kid.history)} — запись`);
+        tip.push(kid.fresh ? `+ приёмщик ≈${usd(part)}: столько стоил вход прошлого приёмщика этого треда, ${tok(kid.history)}, — каждый приёмщик начинает новую сессию` : `+ приёмщик ${usd(part)}: инструкции ${tok(kid.prefix)} — ${warm ? "из кэша" : "запись"}, разговор треда ${tok(kid.history)} — запись`);
       }
       const partial = own != null && turn.partialEntry && !kid;
       if (partial)
@@ -882,6 +893,36 @@ var require_renderer = __commonJS((exports2) => {
       clearTimeout(tickTimer);
       if (busy.size)
         tickTimer = setTimeout(refresh, 30000);
+      if (revealing)
+        reveal();
+    }
+    let revealing = null;
+    function reveal() {
+      const id = revealing.id;
+      const row = () => [...document2.querySelectorAll("#list .tr[data-id]")].find((r) => r.dataset.id === id);
+      if (row()) {
+        revealing = null;
+        if (!open.has(id)) {
+          open.add(id);
+          render();
+        }
+        row().scrollIntoView({ block: "start" });
+        return;
+      }
+      if (!(state.threads || []).some((t) => t.id === id)) {
+        if (Date.now() > revealing.until)
+          revealing = null;
+        return;
+      }
+      const search = document2.getElementById("search");
+      const wider = PERIODS[PERIODS.findIndex(([, days]) => days === period) + 1];
+      const control = search.value ? search : wider && document2.getElementById("period");
+      if (!control) {
+        revealing = null;
+        return;
+      }
+      control.value = control === search ? "" : String(wider[1]);
+      control.dispatchEvent(new Event(control === search ? "input" : "change", { bubbles: true }));
     }
     const HOLD = 1e4;
     let hovered = null;
@@ -1035,6 +1076,11 @@ ${esc(f.text)}`).join("");
         refresh();
         return;
       }
+      if (m && m.kind === "reveal") {
+        revealing = { id: m.id, until: Date.now() + 1e4 };
+        render();
+        return;
+      }
       if (m && m.kind === "archive")
         archive = m.threads || [];
       else
@@ -1098,6 +1144,18 @@ function remember(name, value) {
     sessionStorage.setItem(`claude-usage-panel.${name}`, JSON.stringify(value));
   } catch {}
 }
+function stored(name) {
+  try {
+    return localStorage.getItem(`claude-usage-panel.${name}`);
+  } catch {
+    return null;
+  }
+}
+function store(name, value) {
+  try {
+    localStorage.setItem(`claude-usage-panel.${name}`, value);
+  } catch {}
+}
 module.exports = Plugin.define({
   setup(ctx) {
     const [opened, setOpened] = createSignal(remembered("opened", false));
@@ -1125,8 +1183,26 @@ module.exports = Plugin.define({
       button.onclick = toggle;
       frame.title = "Расход по проектам и тредам";
       frame.setAttribute("sandbox", "allow-same-origin");
-      frame.style.cssText = "display:block;border:0;width:100%;height:34vh;min-height:120px;resize:vertical";
-      container.append(button, error, preview, frame);
+      const grip = document.createElement("div");
+      grip.title = "Потяните, чтобы изменить высоту расхода";
+      const fit = (h) => Math.round(Math.min(Math.max(h, 120), window.innerHeight - 160));
+      const saved = Number(stored("height")) || 0;
+      frame.style.cssText = `display:block;border:0;width:100%;height:${saved ? `${fit(saved)}px` : "34vh"};min-height:120px`;
+      grip.onpointerdown = (down) => {
+        down.preventDefault();
+        grip.setPointerCapture(down.pointerId);
+        const top = down.clientY, start = frame.offsetHeight;
+        frame.style.pointerEvents = "none";
+        grip.onpointermove = (move) => {
+          frame.style.height = `${fit(start + top - move.clientY)}px`;
+        };
+        grip.onpointerup = grip.onpointercancel = () => {
+          grip.onpointermove = grip.onpointerup = grip.onpointercancel = null;
+          frame.style.pointerEvents = "";
+          store("height", String(frame.offsetHeight));
+        };
+      };
+      container.append(grip, button, error, preview, frame);
       let disposed = false, drawing = false, dirty = false, ready = false;
       let data, currentClient, unsubscribe, timer, objectURL;
       function closePreview() {
@@ -1181,6 +1257,7 @@ module.exports = Plugin.define({
         const dark = ctx.appearance.mode() === "dark";
         const colors = THEMES[dark ? "dark" : "light"];
         container.style.cssText = `background:${colors["panel-background"]}`;
+        grip.style.cssText = `height:6px;cursor:ns-resize;touch-action:none;border-top:1px solid ${colors["dropdown-border"]}`;
         button.style.cssText = `display:block;padding:8px 10px 2px;border:0;background:none;cursor:pointer;color:${colors.foreground};font:700 13px ${font}`;
         const style = frame.contentDocument?.documentElement?.style;
         if (!style)
@@ -1223,6 +1300,10 @@ module.exports = Plugin.define({
             }
             post({ kind: "live", data: value.data });
             post({ kind: "busy", ids: value.ids });
+            if (reveal) {
+              post({ kind: "reveal", id: reveal });
+              reveal = undefined;
+            }
             error.textContent = "";
           } while (dirty);
         } catch (e) {
@@ -1270,17 +1351,15 @@ module.exports = Plugin.define({
           control.addEventListener(event, () => remember("filters", Object.fromEntries(controls.map((c) => [c.id, c.value]))));
         }
       };
+      let reveal;
       const showThread = (event) => {
-        if (typeof event.detail?.search !== "string")
+        if (typeof event.detail?.id !== "string")
           return;
-        remember("filters", { ...remembered("filters", {}), search: event.detail.search });
-        if (!opened())
+        reveal = event.detail.id;
+        if (opened())
+          refresh();
+        else
           toggle();
-        const search = ready && frame.contentDocument?.getElementById("search");
-        if (!search)
-          return;
-        search.value = event.detail.search;
-        search.dispatchEvent(new frame.contentWindow.Event("input", { bubbles: true }));
       };
       window.addEventListener("claude-usage-panel:show", showThread);
       frame.srcdoc = markup;
@@ -1293,6 +1372,7 @@ module.exports = Plugin.define({
         button.setAttribute("aria-expanded", String(shown));
         frame.style.display = shown ? "block" : "none";
         error.hidden = !shown;
+        grip.hidden = !shown;
         clearInterval(timer);
         if (shown) {
           refresh();

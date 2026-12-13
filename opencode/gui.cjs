@@ -25,6 +25,13 @@ function remembered(name, fallback) {
 function remember(name, value) {
   try { sessionStorage.setItem(`claude-usage-panel.${name}`, JSON.stringify(value)); } catch {}
 }
+// The height is the person's layout, so unlike the filters it outlives the window.
+function stored(name) {
+  try { return localStorage.getItem(`claude-usage-panel.${name}`); } catch { return null; }
+}
+function store(name, value) {
+  try { localStorage.setItem(`claude-usage-panel.${name}`, value); } catch {}
+}
 
 module.exports = Plugin.define({
   setup(ctx) {
@@ -44,8 +51,25 @@ module.exports = Plugin.define({
       button.onclick = toggle;
       frame.title = 'Расход по проектам и тредам';
       frame.setAttribute('sandbox', 'allow-same-origin');
-      frame.style.cssText = 'display:block;border:0;width:100%;height:34vh;min-height:120px;resize:vertical';
-      container.append(button, error, preview, frame);
+      // The strip grows upward from its top edge.
+      const grip = document.createElement('div');
+      grip.title = 'Потяните, чтобы изменить высоту расхода';
+      const fit = h => Math.round(Math.min(Math.max(h, 120), window.innerHeight - 160));
+      const saved = Number(stored('height')) || 0;
+      frame.style.cssText = `display:block;border:0;width:100%;height:${saved ? `${fit(saved)}px` : '34vh'};min-height:120px`;
+      grip.onpointerdown = down => {
+        down.preventDefault();
+        grip.setPointerCapture(down.pointerId);
+        const top = down.clientY, start = frame.offsetHeight;
+        frame.style.pointerEvents = 'none';
+        grip.onpointermove = move => { frame.style.height = `${fit(start + top - move.clientY)}px`; };
+        grip.onpointerup = grip.onpointercancel = () => {
+          grip.onpointermove = grip.onpointerup = grip.onpointercancel = null;
+          frame.style.pointerEvents = '';
+          store('height', String(frame.offsetHeight));
+        };
+      };
+      container.append(grip, button, error, preview, frame);
       let disposed = false, drawing = false, dirty = false, ready = false;
       let data, currentClient, unsubscribe, timer, objectURL;
       function closePreview() {
@@ -89,6 +113,7 @@ module.exports = Plugin.define({
         const colors = THEMES[dark ? 'dark' : 'light'];
         // The title sits above the table, with the table's own left edge, font and colours.
         container.style.cssText = `background:${colors['panel-background']}`;
+        grip.style.cssText = `height:6px;cursor:ns-resize;touch-action:none;border-top:1px solid ${colors['dropdown-border']}`;
         button.style.cssText = `display:block;padding:8px 10px 2px;border:0;background:none;cursor:pointer;color:${colors.foreground};font:700 13px ${font}`;
         const style = frame.contentDocument?.documentElement?.style;
         if (!style) return;
@@ -122,6 +147,7 @@ module.exports = Plugin.define({
             if (client !== selectedClient() || current?.key !== ctx.sessions.current()?.key || directory !== ctx.sessions.current()?.directory) { dirty = true; continue; }
             post({ kind: 'live', data: value.data });
             post({ kind: 'busy', ids: value.ids });
+            if (reveal) { post({ kind: 'reveal', id: reveal }); reveal = undefined; }
             error.textContent = '';
           } while (dirty);
         } catch (e) { status(e); }
@@ -158,15 +184,12 @@ module.exports = Plugin.define({
           control.addEventListener(event, () => remember('filters', Object.fromEntries(controls.map(c => [c.id, c.value]))));
         }
       };
-      // The judge's executor pill asks to see its thread: the panel opens with the thread found by its title.
+      // The judge's executor pill asks to see its thread: the panel opens, unfolds it and scrolls to it.
+      let reveal;
       const showThread = event => {
-        if (typeof event.detail?.search !== 'string') return;
-        remember('filters', { ...remembered('filters', {}), search: event.detail.search });
-        if (!opened()) toggle();
-        const search = ready && frame.contentDocument?.getElementById('search');
-        if (!search) return;
-        search.value = event.detail.search;
-        search.dispatchEvent(new frame.contentWindow.Event('input', { bubbles: true }));
+        if (typeof event.detail?.id !== 'string') return;
+        reveal = event.detail.id;
+        if (opened()) void refresh(); else toggle();
       };
       window.addEventListener('claude-usage-panel:show', showThread);
       // The frame itself runs no scripts. Its trusted, bundled renderer gets
@@ -181,6 +204,7 @@ module.exports = Plugin.define({
         button.setAttribute('aria-expanded', String(shown));
         frame.style.display = shown ? 'block' : 'none';
         error.hidden = !shown;
+        grip.hidden = !shown;
         clearInterval(timer);
         if (shown) {
           void refresh();

@@ -65,7 +65,7 @@ function price(receipt, model, overrides) {
 }
 
 function projectSession(info, messages, extra, { cutoff = 0, rates = {}, models = new Map(), window, measuredMessage, details = {} } = {}) {
-  const turns = [], owners = new Map(), seen = new Set(), unpriced = {}, cacheWindows = new Map();
+  const turns = [], owners = new Map(), seen = new Set(), unpriced = {}, cacheWindows = new Map(), reviews = new Map();
   let turn, idle = true;
   const filesOf = m => (m.files ?? []).map((f, index) => ({
     path: `opencode-attachment:${encodeURIComponent(info.id)}:${encodeURIComponent(m.id)}:${index}`, label: f.name ?? f.mime, media: f.mime,
@@ -91,6 +91,10 @@ function projectSession(info, messages, extra, { cutoff = 0, rates = {}, models 
     if (receipt.role === 'reviewer') {
       actor = owner.children ??= { totals: totals(), usd: 0, requests: 0, tools: {} };
       owner.partialEntry = true;
+      // Every review is a new session: its first request reads the instructions and the thread anew.
+      const first = reviews.get(receipt.sessionID);
+      if (!first || receipt.at < first.at) reviews.set(receipt.sessionID, { at: receipt.at, tokens: priced.input, known: !priced.totalUnknown,
+        usd: priced.t.usdInput + priced.t.usdCacheRead + priced.t.usdCacheWrite1h + priced.t.usdCacheWrite5m + priced.t.usdCacheWriteUnknown });
     }
     for (const dest of new Set([owner, actor])) {
       add(dest.totals, priced.t);
@@ -150,9 +154,12 @@ function projectSession(info, messages, extra, { cutoff = 0, rates = {}, models 
   const newest = visible.at(-1), total = totals();
   for (const t of visible) add(total, t.totals);
   const dir = info.location.directory;
+  // The next review costs about what the last one's first request did: the thread grows only by the new turn.
+  const review = [...reviews.values()].sort((a, b) => b.at - a.at)[0];
+  const childEntry = review?.known ? { prefix: 0, history: review.tokens, until: null, warm: review.usd, cold: review.usd, fresh: true } : undefined;
   return { thread: { source: 'opencode', id: info.id, dir, project: pathKey(dir), projectLabel: projectName(dir), title: info.title,
     firstAt: visible[0].at, lastAt: newest.lastAt ?? newest.at, table: newest.table, compactAt: newest.compactAt,
-    turns: visible, totals: total, usd: total.usd, requests: total.requests }, unpriced };
+    turns: visible, totals: total, usd: total.usd, requests: total.requests, ...(childEntry ? { childEntry } : {}) }, unpriced };
 }
 
 module.exports = { projectSession, modelKey, pathKey, projectName };

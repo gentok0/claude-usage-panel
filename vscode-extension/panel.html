@@ -267,7 +267,8 @@ function cacheCell(turn, current, kid) {
     const warm = new Date(kid.until).getTime() > Date.now();
     const part = warm ? kid.warm : kid.cold;
     entry += part;
-    tip.push(`+ приёмщик ${usd(part)}: инструкции ${tok(kid.prefix)} — ${warm ? 'из кэша' : 'запись'}, разговор треда ${tok(kid.history)} — запись`);
+    tip.push(kid.fresh ? `+ приёмщик ≈${usd(part)}: столько стоил вход прошлого приёмщика этого треда, ${tok(kid.history)}, — каждый приёмщик начинает новую сессию`
+      : `+ приёмщик ${usd(part)}: инструкции ${tok(kid.prefix)} — ${warm ? 'из кэша' : 'запись'}, разговор треда ${tok(kid.history)} — запись`);
   }
   const partial = own != null && turn.partialEntry && !kid;
   if (partial) tip.push('Цена следующего запроса приёмщика неизвестна');
@@ -530,6 +531,29 @@ function render() {
   // Время хода растёт и без новых данных.
   clearTimeout(tickTimer);
   if (busy.size) tickTimer = setTimeout(refresh, 30e3);
+  if (revealing) reveal();
+}
+
+// Судья просит показать тред: он раскрывается и встаёт в начало видимой части. Если тред в данных есть, но его прячет
+// фильтр, очищается поиск, а потом период расширяется до первого, где тред виден; пока данные с тредом не пришли,
+// следующие перерисовки пробуют ещё 10 секунд.
+let revealing = null;
+function reveal() {
+  const id = revealing.id;
+  const row = () => [...document.querySelectorAll('#list .tr[data-id]')].find((r) => r.dataset.id === id);
+  if (row()) {
+    revealing = null;
+    if (!open.has(id)) { open.add(id); render(); }
+    row().scrollIntoView({ block: 'start' });
+    return;
+  }
+  if (!(state.threads || []).some((t) => t.id === id)) { if (Date.now() > revealing.until) revealing = null; return; }
+  const search = document.getElementById('search');
+  const wider = PERIODS[PERIODS.findIndex(([, days]) => days === period) + 1];
+  const control = search.value ? search : wider && document.getElementById('period');
+  if (!control) { revealing = null; return; }
+  control.value = control === search ? '' : String(wider[1]);
+  control.dispatchEvent(new Event(control === search ? 'input' : 'change', { bubbles: true }));
 }
 
 // Подсказка браузера живёт, пока жив элемент под мышью, а перерисовка заменяет все строки — пока идёт тред, это каждые
@@ -666,6 +690,7 @@ window.addEventListener('message', (e) => {
     render(); return;
   }
   if (m && m.kind === 'busy') { busy = new Set(m.ids || []); refresh(); return; }
+  if (m && m.kind === 'reveal') { revealing = { id: m.id, until: Date.now() + 10e3 }; render(); return; }
   if (m && m.kind === 'archive') archive = m.threads || [];
   else state = (m && m.kind === 'live' ? m.data : m) || { threads: [] };
   merged = null;
