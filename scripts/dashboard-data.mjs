@@ -5,6 +5,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { createHash } from 'node:crypto';
 import {
   cacheDir, emptyTotals, addTotals, scanTranscript, sumModels, isRealRequest, normalizeModel,
   priceRecord, PRICES, senderMarks, sentByPerson, namesJournalDir, childSessions,
@@ -364,10 +365,11 @@ function logins(now) {
 const latest = (marks, at) => (marks.filter((x) => x.at <= at).pop() || marks[0]) ?? null;
 
 // Разбор журнала зависит от кода сборщика и от цен: сменилось что-то из них — прежний кэш не годится.
-const PARSER = JSON.stringify([
-  ['dashboard-data.mjs', 'usage-lib.mjs', 'attachments.mjs'].map((f) => fs.statSync(new URL(f, import.meta.url)).mtimeMs),
-  PRICES,
-]);
+// Код узнаётся по содержимому файлов: время их записи у каждой установленной копии своё, даже при том же коде.
+const CODE = ['dashboard-data.mjs', 'usage-lib.mjs', 'attachments.mjs']
+  .reduce((hash, f) => hash.update(fs.readFileSync(new URL(f, import.meta.url))), createHash('sha256'))
+  .digest('hex').slice(0, 12);
+const PARSER = JSON.stringify([CODE, PRICES]);
 
 // Прибавить долю запуска к ходу или к другой доле: числа складываются, а причины промахов, вызовы инструментов и их входы —
 // по своим ключам.
@@ -454,7 +456,8 @@ function build(currentDir) {
   const current = path.basename(currentDir);
   // Журнал только дописывается, поэтому разобранный тред годен, пока у файла прежние размер и время записи:
   // разбор всех журналов шёл секунды на каждом событии, а меняются обычно один-два открытых треда.
-  const cacheFile = path.join(cacheDir(), 'journals.json');
+  // У каждой версии кода свой файл: треды, открытые на разных версиях, иначе по очереди выбрасывали бы кэш друг друга.
+  const cacheFile = path.join(cacheDir(), `journals-${CODE}.json`);
   let before = {};
   try {
     const cached = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
@@ -486,7 +489,17 @@ function build(currentDir) {
     }
   }
   // Снимок разбора пишется до того, как ниже ходы получат вход, а треды потеряют список организаций.
-  if (STORE) writeAtomic(cacheFile, JSON.stringify({ parser: PARSER, files: parsed }));
+  if (STORE) {
+    writeAtomic(cacheFile, JSON.stringify({ parser: PARSER, files: parsed }));
+    // Кэш, который сутки никто не переписывал, остался от версии, на которой не открыт ни один тред.
+    for (const name of fs.readdirSync(cacheDir())) {
+      const file = path.join(cacheDir(), name);
+      if (file === cacheFile || !/^journals(-[0-9a-f]+)?\.json$/.test(name)) continue;
+      try {
+        if (Date.now() - fs.statSync(file).mtimeMs > 24 * HOUR) fs.unlinkSync(file);
+      } catch { /* его уже удалил соседний запуск */ }
+    }
+  }
   const kids = foldChildren(Object.values(parsed).map((e) => e.thread), children);
   childEntries(Object.values(parsed).map((e) => e.thread), kids);
   const gone = [];
