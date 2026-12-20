@@ -64,14 +64,18 @@ var require_data = __commonJS((exports2, module2) => {
     { input: 8, output: 40, cache: { read: 0.4, write: 10 } },
     { tier: { type: "context", size: 272000 }, input: 16, output: 60, cache: { read: 0.8, write: 20 } }
   ];
-  var astraModels = new Set(["openai/gpt-6.2-astra", "openai/gpt-6.3-astra"]);
+  var sol = [
+    { input: 2, output: 10, cache: { read: 0.1, write: 2.5 } },
+    { tier: { type: "context", size: 272000 }, input: 4, output: 15, cache: { read: 0.2, write: 5 } }
+  ];
+  var apiRates = { "openai/gpt-6.2-astra": astra, "openai/gpt-6.3-astra": astra, "openai/gpt-6.2-sol": sol };
   var cacheLife = { openai: 30 * 60000, "claude-agent": 60 * 60000, anthropic: 60 * 60000 };
   function price(receipt, model, overrides) {
     const u = receipt.tokens;
     const input = u.input + u.cache.read + u.cache.write;
     const key = modelKey(receipt.model);
     const standard = !receipt.serviceTier || ["default", "standard"].includes(receipt.serviceTier);
-    const equivalent = astraModels.has(key) && !u.cache.write && standard ? astra : [];
+    const equivalent = apiRates[key] && !u.cache.write && standard ? apiRates[key] : [];
     const catalog = receipt.rates?.length ? receipt.rates : model?.cost;
     const published = standard && catalog?.some((r) => r.input > 0 || r.output > 0 || r.cache?.read > 0 || r.cache?.write > 0);
     const configured = overrides[key] ?? (published ? catalog : equivalent);

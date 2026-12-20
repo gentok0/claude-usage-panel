@@ -9,14 +9,18 @@ const articles = ['input', 'cacheRead', 'cacheWrite1h', 'cacheWrite5m', 'cacheWr
 const totals = () => Object.fromEntries(articles.map(k => [k, 0]));
 const add = (a, b) => { for (const k of articles) a[k] += b[k] ?? 0; };
 
-// API-equivalent Standard USD, not a ChatGPT subscription debit. Rates and the long-context threshold, the same
-// for both: https://developers.openai.com/api/docs/models/gpt-6.2-astra , …/gpt-6.3-astra ; write — 30 minutes.
+// API-equivalent Standard USD, not a ChatGPT subscription debit. Rates and the long-context threshold from the model pages:
+// https://developers.openai.com/api/docs/models/gpt-6.2-astra , …/gpt-6.3-astra , …/gpt-6.2-sol ; write — 30 minutes.
 // Without a TTL breakdown its separately reported writes cannot be priced this way.
 const astra = [
   { input: 8, output: 40, cache: { read: 0.4, write: 10 } },
   { tier: { type: 'context', size: 272000 }, input: 16, output: 60, cache: { read: 0.8, write: 20 } },
 ];
-const astraModels = new Set(['openai/gpt-6.2-astra', 'openai/gpt-6.3-astra']);
+const sol = [
+  { input: 2, output: 10, cache: { read: 0.1, write: 2.5 } },
+  { tier: { type: 'context', size: 272000 }, input: 4, output: 15, cache: { read: 0.2, write: 5 } },
+];
+const apiRates = { 'openai/gpt-6.2-astra': astra, 'openai/gpt-6.3-astra': astra, 'openai/gpt-6.2-sol': sol };
 // How long a provider keeps the prompt cached when its receipt does not say: the user's figure for every calculation.
 const cacheLife = { openai: 30 * 60e3, 'claude-agent': 60 * 60e3, anthropic: 60 * 60e3 };
 
@@ -25,7 +29,7 @@ function price(receipt, model, overrides) {
   const input = u.input + u.cache.read + u.cache.write;
   const key = modelKey(receipt.model);
   const standard = !receipt.serviceTier || ['default', 'standard'].includes(receipt.serviceTier);
-  const equivalent = astraModels.has(key) && !u.cache.write && standard ? astra : [];
+  const equivalent = apiRates[key] && !u.cache.write && standard ? apiRates[key] : [];
   const catalog = receipt.rates?.length ? receipt.rates : model?.cost;
   const published = standard && catalog?.some(r => r.input > 0 || r.output > 0 || r.cache?.read > 0 || r.cache?.write > 0);
   const configured = overrides[key] ?? (published ? catalog : equivalent);
