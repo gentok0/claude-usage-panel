@@ -61,8 +61,8 @@ var require_data = __commonJS((exports2, module2) => {
       a[k] += b[k] ?? 0;
   };
   var astra = [
-    { input: 8, output: 40, cache: { read: 0.4, write: 0 } },
-    { tier: { type: "context", size: 272000 }, input: 16, output: 60, cache: { read: 0.8, write: 0 } }
+    { input: 8, output: 40, cache: { read: 0.4, write: 10 } },
+    { tier: { type: "context", size: 272000 }, input: 16, output: 60, cache: { read: 0.8, write: 20 } }
   ];
   var astraModels = new Set(["openai/gpt-6.2-astra", "openai/gpt-6.3-astra"]);
   var cacheLife = { openai: 30 * 60000, "claude-agent": 60 * 60000, anthropic: 60 * 60000 };
@@ -77,11 +77,12 @@ var require_data = __commonJS((exports2, module2) => {
     const configured = overrides[key] ?? (published ? catalog : equivalent);
     const rates = Array.isArray(configured) ? configured.filter((r) => r && [r.input, r.output, r.cache?.read, r.cache?.write].every((n) => Number.isFinite(n) && n >= 0)) : [];
     const tier = rates.filter((r) => r.tier?.type === "context" && input > r.tier.size).sort((a, b) => b.tier.size - a.tier.size)[0] ?? rates.find((r) => !r.tier);
+    const unreported = configured === equivalent && equivalent.length > 0 && input >= 1024;
     const t = totals();
     Object.assign(t, {
-      input: u.input,
+      input: unreported ? 0 : u.input,
       cacheRead: u.cache.read,
-      cacheWriteUnknown: u.cache.write,
+      cacheWriteUnknown: unreported ? u.input : u.cache.write,
       thinking: u.reasoning,
       output: u.output + u.reasoning,
       requests: 1
@@ -119,6 +120,7 @@ var require_data = __commonJS((exports2, module2) => {
     return {
       t,
       input,
+      unreported,
       tier: detailed ? undefined : tier,
       estimate: known && !(receipt.cost > 0) && t.usd > 0,
       totalUnknown: !known && !(receipt.cost > 0),
@@ -206,9 +208,9 @@ var require_data = __commonJS((exports2, module2) => {
           if (actor.cacheTtlMs && d?.rates && !rates[name]) {
             actor.entryLive = priced.input * d.rates.read / 1e6;
             actor.entryCold = priced.input * (actor.cacheTtlMs === 3600000 ? d.rates.w1h : d.rates.w5m) / 1e6;
-          } else if (actor.cacheTtlMs && priced.tier && !priced.tier.cache.write) {
+          } else if (actor.cacheTtlMs && priced.tier && (!priced.tier.cache.write || priced.unreported)) {
             actor.entryLive = priced.input * priced.tier.cache.read / 1e6;
-            actor.entryCold = priced.input * priced.tier.input / 1e6;
+            actor.entryCold = priced.input * (priced.unreported ? priced.tier.cache.write : priced.tier.input) / 1e6;
           } else {
             delete actor.entryLive;
             delete actor.entryCold;
