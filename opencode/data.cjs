@@ -10,11 +10,11 @@ const totals = () => Object.fromEntries(articles.map(k => [k, 0]));
 const add = (a, b) => { for (const k of articles) a[k] += b[k] ?? 0; };
 
 // API-equivalent Standard USD, not a ChatGPT subscription debit. Rates and the long-context threshold, the same
-// for both: https://developers.openai.com/api/docs/models/gpt-6.2-astra , …/gpt-6.3-astra .
+// for both: https://developers.openai.com/api/docs/models/gpt-6.2-astra , …/gpt-6.3-astra ; write — 30 minutes.
 // Without a TTL breakdown its separately reported writes cannot be priced this way.
 const astra = [
-  { input: 8, output: 40, cache: { read: 0.4, write: 0 } },
-  { tier: { type: 'context', size: 272000 }, input: 16, output: 60, cache: { read: 0.8, write: 0 } },
+  { input: 8, output: 40, cache: { read: 0.4, write: 10 } },
+  { tier: { type: 'context', size: 272000 }, input: 16, output: 60, cache: { read: 0.8, write: 20 } },
 ];
 const astraModels = new Set(['openai/gpt-6.2-astra', 'openai/gpt-6.3-astra']);
 // How long a provider keeps the prompt cached when its receipt does not say: the user's figure for every calculation.
@@ -33,8 +33,10 @@ function price(receipt, model, overrides) {
     [r.input, r.output, r.cache?.read, r.cache?.write].every(n => Number.isFinite(n) && n >= 0)) : [];
   const tier = rates.filter(r => r.tier?.type === 'context' && input > r.tier.size).sort((a, b) => b.tier.size - a.tier.size)[0] ??
     rates.find(r => !r.tier);
+  // The ChatGPT sign-in reports no cache writes, while the API writes the uncached part of every prompt of 1024+ tokens.
+  const unreported = configured === equivalent && equivalent.length > 0 && input >= 1024;
   const t = totals();
-  Object.assign(t, { input: u.input, cacheRead: u.cache.read, cacheWriteUnknown: u.cache.write,
+  Object.assign(t, { input: unreported ? 0 : u.input, cacheRead: u.cache.read, cacheWriteUnknown: unreported ? u.input : u.cache.write,
     thinking: u.reasoning, output: u.output + u.reasoning, requests: 1 });
   const details = receipt.claude;
   const split = details && details.one + details.five === u.cache.write;
@@ -60,7 +62,7 @@ function price(receipt, model, overrides) {
   const different = Number.isFinite(receipt.cost) && receipt.cost > 0 && Math.abs(receipt.cost - t.usd) > 1e-8;
   if (different) t.usd = receipt.cost;
   const known = Boolean(tier || detailed);
-  return { t, input, tier: detailed ? undefined : tier, estimate: known && !(receipt.cost > 0) && t.usd > 0,
+  return { t, input, unreported, tier: detailed ? undefined : tier, estimate: known && !(receipt.cost > 0) && t.usd > 0,
     totalUnknown: !known && !(receipt.cost > 0), articlesUnknown: !known || different };
 }
 
@@ -118,10 +120,10 @@ function projectSession(info, messages, extra, { cutoff = 0, rates = {}, models 
         if (actor.cacheTtlMs && d?.rates && !rates[name]) {
           actor.entryLive = priced.input * d.rates.read / 1e6;
           actor.entryCold = priced.input * (actor.cacheTtlMs === 3600000 ? d.rates.w1h : d.rates.w5m) / 1e6;
-        } else if (actor.cacheTtlMs && priced.tier && !priced.tier.cache.write) {
-          // Without a cache write rate a cold entry pays the table at the input rate.
+        } else if (actor.cacheTtlMs && priced.tier && (!priced.tier.cache.write || priced.unreported)) {
+          // A cold entry writes the table anew; without a cache write rate it pays the input rate.
           actor.entryLive = priced.input * priced.tier.cache.read / 1e6;
-          actor.entryCold = priced.input * priced.tier.input / 1e6;
+          actor.entryCold = priced.input * (priced.unreported ? priced.tier.cache.write : priced.tier.input) / 1e6;
         } else { delete actor.entryLive; delete actor.entryCold; }
       }
     }
