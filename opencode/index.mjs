@@ -4,7 +4,7 @@ import os from 'node:os';
 import { createHash } from 'node:crypto';
 import contract from './contract.cjs';
 import { readLegacySnapshot } from '../scripts/legacy-snapshot.mjs';
-import { claudeDetails } from './claude-details.mjs';
+import { claudeDetails, estimatedDetails } from './claude-details.mjs';
 
 const hash = text => createHash('sha256').update(text).digest('hex');
 const absent = error => { if (error.code !== 'ENOENT') throw error; };
@@ -47,7 +47,10 @@ export default {
         const items = [];
         for (const n of names.filter(n => /^[a-f0-9]{64}\.json$/.test(n))) {
           const row = JSON.parse(await fs.readFile(path.join(folder, n), 'utf8'));
-          if (row.publicID === sessionID) for (const r of row.receipts ?? []) items.push({ ...r, publicTurn: row.turn });
+          if (row.publicID === sessionID) for (const r of row.receipts ?? []) {
+            const claude = r.claude ?? (r.model?.providerID === 'claude-agent' ? estimatedDetails(r.name, r.tokens) : undefined);
+            items.push({ ...r, ...(claude ? { claude } : {}), publicTurn: row.turn });
+          }
         }
         return { items };
       },
