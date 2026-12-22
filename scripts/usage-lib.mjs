@@ -1,5 +1,5 @@
 // Shared token/price logic for the status line and the summary report.
-// Prices: https://platform.claude.com/docs/en/about-claude/pricing (checked 2026-09-24).
+// Prices: https://platform.claude.com/docs/en/about-claude/pricing (checked 2026-12-22).
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -11,6 +11,8 @@ const OPUS_FAST = { in: 10, w5m: 12.5, w1h: 20, read: 1, out: 50 };
 // Opus 5.5 reads its cache at 0.05x input, not the usual 0.1x.
 const OPUS_55 = { in: 4, w5m: 5, w1h: 8, read: 0.2, out: 20 };
 const OPUS_55_FAST = { in: 8, w5m: 10, w1h: 16, read: 0.4, out: 40 };
+const FABLE_52 = { in: 8, w5m: 10, w1h: 16, read: 0.2, out: 40 };
+const FABLE_52_FAST = { in: 16, w5m: 20, w1h: 32, read: 0.4, out: 80 };
 const FABLE_51 = { in: 10, w5m: 12.5, w1h: 20, read: 0.25, out: 50 };
 const FABLE_5 = { in: 10, w5m: 12.5, w1h: 20, read: 1, out: 50 };
 
@@ -21,18 +23,22 @@ const DEFAULT_PRICES = {
   'claude-opus-4-7': OPUS,
   'claude-opus-4-6': OPUS,
   'claude-opus-4-5': OPUS,
+  'claude-fable-5-2': { ...FABLE_52, fast: FABLE_52_FAST },
   'claude-fable-5-1': FABLE_51,
   'claude-mythos-5-1': FABLE_51,
   'claude-fable-5': FABLE_5,
   'claude-mythos-5': FABLE_5,
+  'claude-sonnet-5-5': { in: 2, w5m: 2.5, w1h: 4, read: 0.1, out: 10 },
   'claude-sonnet-5': { in: 2, w5m: 2.5, w1h: 4, read: 0.2, out: 10 },
   'claude-sonnet-4-6': { in: 3, w5m: 3.75, w1h: 6, read: 0.3, out: 15 },
   'claude-sonnet-4-5': { in: 3, w5m: 3.75, w1h: 6, read: 0.3, out: 15 },
+  // Over 100 000 prompt tokens — input with cache reads and writes — the whole request pays five times these rates.
+  'claude-haiku-5-5': { in: 0.1, w5m: 0.125, w1h: 0.2, read: 0.01, out: 0.5, long: { over: 100000, scale: 5 } },
   'claude-haiku-4-5': { in: 1, w5m: 1.25, w1h: 2, read: 0.1, out: 5 },
 };
 
 export const WEB_SEARCH_USD = 0.01; // $10 per 1000 searches
-const DEFAULT_CHECKED = '2026-09-24';
+const DEFAULT_CHECKED = '2026-12-22';
 
 // Rates are data, not code: prices.json in the plugin data directory replaces individual
 // rows and `multiplier` applies a flat contracted discount, so refreshing them is one file
@@ -57,7 +63,7 @@ function readPricesFile() {
 function scaleRates(rates, k) {
   const out = {};
   for (const [field, value] of Object.entries(rates)) {
-    out[field] = field === 'fast' ? scaleRates(value, k) : value * k;
+    out[field] = field === 'fast' ? scaleRates(value, k) : typeof value === 'number' ? value * k : value;
   }
   return out;
 }
@@ -134,7 +140,8 @@ export function priceRecord(usage, model, missTokens = 0) {
   const base = PRICES[key];
   const fast = usage.speed === 'fast';
   const p = base ? (fast && base.fast ? base.fast : base) : null;
-  const geo = usage.inference_geo === 'us' ? 1.1 : 1;
+  const prompt = (usage.input_tokens ?? 0) + (usage.cache_read_input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0);
+  const geo = (usage.inference_geo === 'us' ? 1.1 : 1) * (base?.long && prompt > base.long.over ? base.long.scale : 1);
 
   const cc = usage.cache_creation || {};
   const w1h = cc.ephemeral_1h_input_tokens ?? 0;

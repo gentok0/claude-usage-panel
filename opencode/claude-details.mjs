@@ -7,15 +7,11 @@ import { PRICES, WEB_SEARCH_USD, normalizeModel } from '../scripts/usage-lib.mjs
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const FIELDS = ['in', 'read', 'w5m', 'w1h', 'out'];
 
-// Public API equivalents, not subscription charges. Published Haiku 5.5 prices change for the *whole request* above 100k
-// input tokens.
+// Public API equivalents, not subscription charges.
 function ratesOf(name, tokens, fast = false, scale = 1) {
-  const base = PRICES[name] ?? ({
-    'claude-haiku-5-5': { in: 0.1, read: 0.01, w5m: 0.125, w1h: 0.2, out: 0.5 },
-    'claude-sonnet-5-5': { in: 2, read: 0.1, w5m: 2.5, w1h: 4, out: 10 },
-  })[name];
+  const base = PRICES[name];
   const rates = fast ? base?.fast : base;
-  if (name === 'claude-haiku-5-5' && tokens.input + tokens.cache.read + tokens.cache.write > 100000) scale *= 5;
+  if (base?.long && tokens.input + tokens.cache.read + tokens.cache.write > base.long.over) scale *= base.long.scale;
   return rates && FIELDS.every(k => Number.isFinite(rates[k])) ? Object.fromEntries(FIELDS.map(k => [k, rates[k] * scale])) : undefined;
 }
 
