@@ -10,6 +10,12 @@ module.exports = {
       required: ['sessionID', 'directory'], additionalProperties: false }, output: { type: 'object' } },
     attachment: { input: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'], additionalProperties: false },
       output: { type: 'object', properties: { name: { type: 'string' }, mime: { type: 'string' }, data: { type: 'string' } }, required: ['name', 'mime', 'data'] } },
+    limits: { input: empty, output: { type: 'object' } },
+    kept: { input: { type: 'object', properties: { except: { type: 'array', items: { type: 'string' } } }, required: ['except'], additionalProperties: false },
+      output: { type: 'object' } },
+    keep: { input: { type: 'object', properties: { info: { type: 'object' }, messages: { type: 'array', items: { type: 'object' } },
+      requests: { type: 'array', items: { type: 'object' } } }, required: ['info', 'messages', 'requests'], additionalProperties: false },
+      output: { type: 'object' } },
   },
   events: { updated: { schema: empty } },
 };

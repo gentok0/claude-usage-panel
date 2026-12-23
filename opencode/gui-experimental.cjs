@@ -25,6 +25,19 @@ var require_contract = __commonJS((exports2, module2) => {
       attachment: {
         input: { type: "object", properties: { path: { type: "string" } }, required: ["path"], additionalProperties: false },
         output: { type: "object", properties: { name: { type: "string" }, mime: { type: "string" }, data: { type: "string" } }, required: ["name", "mime", "data"] }
+      },
+      limits: { input: empty, output: { type: "object" } },
+      kept: {
+        input: { type: "object", properties: { except: { type: "array", items: { type: "string" } } }, required: ["except"], additionalProperties: false },
+        output: { type: "object" }
+      },
+      keep: {
+        input: { type: "object", properties: {
+          info: { type: "object" },
+          messages: { type: "array", items: { type: "object" } },
+          requests: { type: "array", items: { type: "object" } }
+        }, required: ["info", "messages", "requests"], additionalProperties: false },
+        output: { type: "object" }
       }
     },
     events: { updated: { schema: empty } }
@@ -295,18 +308,41 @@ var require_data = __commonJS((exports2, module2) => {
       ...childEntry ? { childEntry } : {}
     }, unpriced };
   }
-  module2.exports = { projectSession, modelKey, pathKey, projectName };
+  var slim = (m) => ({
+    type: m.type,
+    id: m.id,
+    time: m.time,
+    text: m.text,
+    description: m.description,
+    metadata: { judgeSeed: m.metadata?.judgeSeed, judgeAutomatic: m.metadata?.judgeAutomatic },
+    ...m.files?.length ? { files: m.files.map((f) => ({ name: f.name, mime: f.mime })) } : {},
+    ...["assistant", "compaction"].includes(m.type) ? {
+      model: m.model,
+      tokens: m.tokens,
+      cost: m.cost,
+      native: { serviceTier: m.native?.serviceTier ?? m.native?.openai?.serviceTier },
+      content: (m.content ?? []).filter((p) => p.type === "tool").map((p) => ({ type: "tool", name: p.name }))
+    } : {}
+  });
+  var claudeRequests = (messages) => messages.filter((m) => m.model?.providerID === "claude-agent" && m.tokens).map((m) => ({
+    id: m.id,
+    tokens: m.tokens,
+    refs: (m.content ?? []).map((p) => p.native).filter((v) => v?.messageID && v?.sessionID).map(({ messageID, sessionID }) => ({ messageID, sessionID }))
+  })).filter((r) => r.refs.length);
+  module2.exports = { projectSession, modelKey, pathKey, projectName, slim, claudeRequests };
 });
 
 // sources.cjs
 var require_sources = __commonJS((exports2, module2) => {
   var contract = require_contract();
-  var { modelKey, pathKey, projectName, projectSession } = require_data();
+  var { modelKey, pathKey, projectName, projectSession, slim, claudeRequests } = require_data();
   function sources(client, caseSensitive = true) {
     const rpc = client.rpc(contract);
     const cache = new Map;
     const normalize = (d) => caseSensitive ? pathKey(d) : pathKey(d).toLowerCase();
-    let baseline, archive;
+    let baseline, archive, gone = { key: undefined, threads: [] };
+    const sent = new Set;
+    let backlog = Promise.resolve();
     async function snapshot(directory) {
       if (!baseline?.cutoff) {
         const current2 = await rpc.legacy({ archive: false });
@@ -318,16 +354,17 @@ var require_sources = __commonJS((exports2, module2) => {
       }
       const projectFor = new Map(baseline.projects.map((p) => [normalize(p.dir), p]));
       const active = await client.session.active();
-      const found = new Set;
+      const found = new Map, listed = new Set;
       const models = new Map((await client.model.list()).data.map((m) => [modelKey(m), m]));
-      const prices = JSON.stringify([...models].map(([key, m]) => [key, m.cost]));
+      const prices = JSON.stringify([...models].map(([key2, m]) => [key2, m.cost]));
       let cursor;
       do {
         const page = await client.session.list(cursor ? { limit: 100, cursor } : { limit: 100, order: "desc" });
         for (const info of page.data) {
+          listed.add(info.id);
           if (info.metadata?.judgeOwner || info.time.updated < baseline.cutoff)
             continue;
-          found.add(info.id);
+          found.set(info.id, info);
           const stamp = JSON.stringify([info.time.updated, info.title, info.location.directory, info.cost, info.tokens, prices]);
           if (cache.get(info.id)?.stamp === stamp && !Object.hasOwn(active, info.id))
             continue;
@@ -364,14 +401,41 @@ var require_sources = __commonJS((exports2, module2) => {
       for (const id of cache.keys())
         if (!found.has(id))
           cache.delete(id);
+      const key = JSON.stringify([[...listed].sort(), prices, baseline.cutoff]);
+      if (gone.key !== key) {
+        const kept = await Promise.resolve().then(() => rpc.kept({ except: [...listed] })).catch(() => ({ threads: [] }));
+        gone = { key, threads: (kept.threads ?? []).map((record) => {
+          const value = projectSession(record.info, record.messages, record.receipts, { cutoff: baseline.cutoff, rates: baseline.rates, models, details: record.details ?? {} });
+          const legacyProject = projectFor.get(normalize(record.info.location.directory));
+          if (value)
+            value.thread.title = `${record.info.title} · удалён`;
+          if (value && legacyProject)
+            Object.assign(value.thread, { project: legacyProject.key, projectLabel: legacyProject.label });
+          return value;
+        }).filter(Boolean) };
+        const saved = Array.isArray(kept.saved) && new Set(kept.saved);
+        for (const [id, info] of saved ? found : [])
+          if (!saved.has(id) && !sent.has(id)) {
+            sent.add(id);
+            backlog = backlog.then(async () => {
+              const { messages } = await client.experimental.session.export({ sessionID: id });
+              await rpc.keep({
+                info: { id, title: info.title, time: info.time, location: { directory: info.location.directory } },
+                messages: messages.map(slim),
+                requests: claudeRequests(messages)
+              });
+            }).catch(() => sent.delete(id));
+          }
+      }
       const threads = [...baseline.dashboard.threads];
       const unpriced = { ...baseline.dashboard.unpriced };
-      for (const { value } of cache.values())
+      for (const value of [...[...cache.values()].map((entry) => entry.value), ...gone.threads])
         if (value) {
           threads.push(value.thread);
           for (const [k, n] of Object.entries(value.unpriced))
             unpriced[k] = (unpriced[k] ?? 0) + n;
         }
+      const limits = (await Promise.resolve().then(() => rpc.limits({})).catch(() => ({}))).limits;
       threads.sort((a, b) => a.lastAt < b.lastAt ? 1 : -1);
       const current = directory && projectFor.get(normalize(directory));
       return {
@@ -381,6 +445,7 @@ var require_sources = __commonJS((exports2, module2) => {
           threads,
           unpriced,
           account: null,
+          ...limits ? { limits } : {},
           current: current?.key ?? (directory ? pathKey(directory) : ""),
           currentLabel: current?.label ?? (directory ? projectName(directory) : "")
         },
@@ -440,6 +505,15 @@ var require_renderer = __commonJS((exports2) => {
     background: var(--bg);
   }
   header { flex: none; display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; padding: 8px 10px 6px; }
+  /* The subscriptions' limits above the filters, as the user picked them: one line, a bar per window. Only OpenCode's judge brings them. */
+  #limits { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 28px; padding: 8px 10px 0;
+    font: 13px -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif; }
+  #limits:empty { display: none; }
+  #limits b { font-weight: 600; margin-right: 8px; }
+  #limits .win { margin-right: 10px; }
+  #limits .bar { display: inline-block; width: 110px; height: 8px; margin: 0 6px; border-radius: 4px; vertical-align: middle; overflow: hidden;
+    background: color-mix(in srgb, var(--fg) 14%, transparent); }
+  #limits .bar i { display: block; height: 100%; background: #3f8f5f; }
   .muted { color: var(--vscode-descriptionForeground); }
   label.f { display: flex; align-items: center; gap: 4px; }
   label.f span { color: var(--vscode-descriptionForeground); }
@@ -577,6 +651,7 @@ var require_renderer = __commonJS((exports2) => {
 </style>
 </head>
 <body>
+<div id="limits"></div>
 <header>
   <label class="f"><span>область</span><select id="scope"><option value="0">текущий проект</option><option value="1">все проекты</option></select></label>
   <label class="f"><span>период</span><select id="period"></select></label>
@@ -652,6 +727,23 @@ var require_renderer = __commonJS((exports2) => {
         el.textContent = "⚠ Для части запросов цена неизвестна";
         el.title = list.map(([name, count]) => `${name}: ${count} ${requestsWord(count)}`).join("; ");
       }
+    }
+    function renderLimits(limits) {
+      const clock = (ms, withDate) => {
+        const d = new Date(ms), time = d.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
+        if (d.toDateString() === new Date().toDateString())
+          return time;
+        return `${withDate ? d.toLocaleDateString("ru-RU", { day: "2-digit", month: "2-digit" }) : d.toLocaleDateString("ru-RU", { weekday: "short" })} ${time}`;
+      };
+      const windowOf = (name, w) => {
+        if (!w || w.absent)
+          return "";
+        const pct = Math.round(Number(w.pct) || 0), reset = Number(w.resetsAt) * 1000;
+        if (reset <= Date.now())
+          return `<span class="win">${name} <span class="muted">сброшено в ${clock(reset)}</span></span>`;
+        return `<span class="win">${name}<span class="bar"><i style="width:${Math.max(pct, 1.5)}%"></i></span>${pct}% <span class="muted">до ${clock(reset)}</span></span>`;
+      };
+      document2.getElementById("limits").innerHTML = [["claude-agent", "Claude"], ["openai", "ChatGPT"]].filter(([key]) => limits && limits[key] && Number.isFinite(limits[key].at)).map(([key, title]) => `<span><b>${title}</b>${windowOf("5 ч", limits[key].window)}${windowOf("неделя", limits[key].week)}<span class="muted">· данные ${clock(limits[key].at, true)}</span></span>`).join("");
     }
     const freshTurn = (turns) => turns.slice().reverse().find((x) => x.requests > 0);
     const cacheEnd = (turn) => turn.cacheTtlMs === null ? NaN : new Date(turn.lastAt || turn.at).getTime() + (turn.cacheTtlMs ?? 3600000);
@@ -869,6 +961,7 @@ var require_renderer = __commonJS((exports2) => {
       showInput = threads.some((t) => t.window.sum.input > INPUT_MIN || t.window.turns.some((x) => (x.totals.input || 0) > INPUT_MIN));
       const grandTotal = sumOf(threads);
       renderAlert(state.unpriced);
+      renderLimits(state.limits);
       document2.getElementById("period").innerHTML = PERIODS.map(([label, days]) => `<option value="${days}" ${days === period ? "selected" : ""}>${label}</option>`).join("");
       document2.getElementById("scope").value = allProjects ? "1" : "0";
       const groups = new Map;

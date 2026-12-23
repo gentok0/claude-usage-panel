@@ -168,4 +168,16 @@ function projectSession(info, messages, extra, { cutoff = 0, rates = {}, models 
     turns: visible, totals: total, usd: total.usd, requests: total.requests, ...(childEntry ? { childEntry } : {}) }, unpriced };
 }
 
-module.exports = { projectSession, modelKey, pathKey, projectName };
+// What the table needs from a message of a deleted thread: its place in the turns, its text, its counters and the names of its tools.
+const slim = m => ({ type: m.type, id: m.id, time: m.time, text: m.text, description: m.description,
+  metadata: { judgeSeed: m.metadata?.judgeSeed, judgeAutomatic: m.metadata?.judgeAutomatic },
+  ...(m.files?.length ? { files: m.files.map(f => ({ name: f.name, mime: f.mime })) } : {}),
+  ...(['assistant', 'compaction'].includes(m.type) ? { model: m.model, tokens: m.tokens, cost: m.cost,
+    native: { serviceTier: m.native?.serviceTier ?? m.native?.openai?.serviceTier },
+    content: (m.content ?? []).filter(p => p.type === 'tool').map(p => ({ type: 'tool', name: p.name })) } : {}) });
+// Claude's answers and the messages of the Claude Code journal that detail their counters.
+const claudeRequests = messages => messages.filter(m => m.model?.providerID === 'claude-agent' && m.tokens).map(m => ({ id: m.id, tokens: m.tokens,
+  refs: (m.content ?? []).map(p => p.native).filter(v => v?.messageID && v?.sessionID).map(({ messageID, sessionID }) => ({ messageID, sessionID })) }))
+  .filter(r => r.refs.length);
+
+module.exports = { projectSession, modelKey, pathKey, projectName, slim, claudeRequests };
