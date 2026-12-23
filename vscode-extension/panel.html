@@ -266,17 +266,24 @@ function renderLimits(limits) {
     if (d.toDateString() === new Date().toDateString()) return time;
     return `${withDate ? d.toLocaleDateString('ru-RU', { day: '2-digit', month: '2-digit' }) : d.toLocaleDateString('ru-RU', { weekday: 'short' })} ${time}`;
   };
+  // How long until the reset, the two largest units: 4д 3ч, 3ч 20м, 45м.
+  const left = ms => {
+    const m = Math.max(1, Math.round(ms / 60000)), d = Math.floor(m / 1440), h = Math.floor(m / 60) % 24;
+    return d ? `${d}д ${h}ч` : h ? `${h}ч ${m % 60}м` : `${m}м`;
+  };
   const windowOf = (name, w) => {
     if (!w || w.absent) return '';
     const pct = Math.round(Number(w.pct) || 0), reset = Number(w.resetsAt) * 1000;
     if (reset <= Date.now()) return `<span class="win">${name} <span class="muted">сброшено в ${clock(reset)}</span></span>`;
-    return `<span class="win">${name}<span class="bar"><i style="width:${Math.max(pct, 1.5)}%"></i></span>${pct}% <span class="muted">до ${clock(reset)}</span></span>`;
+    return `<span class="win">${name}<span class="bar"><i style="width:${Math.max(pct, 1.5)}%"></i></span>${pct}% <span class="muted">сброс через ${left(reset - Date.now())}</span></span>`;
   };
   document.getElementById('limits').innerHTML = [['claude-agent', 'Claude'], ['openai', 'ChatGPT']]
     .filter(([key]) => limits && limits[key] && Number.isFinite(limits[key].at))
-    .map(([key, title]) => `<span><b>${title}</b>${windowOf('5 ч', limits[key].window)}${windowOf('неделя', limits[key].week)}<span class="muted">· данные ${clock(limits[key].at, true)}</span></span>`)
+    .map(([key, title]) => `<span><b>${title}</b>${windowOf('5 ч', limits[key].window)}${windowOf('неделя', limits[key].week)}<span class="muted">· обновлено ${clock(limits[key].at, true)}</span></span>`)
     .join('');
 }
+// The time left runs on between data updates.
+setInterval(() => { if (state) renderLimits(state.limits); }, 60000);
 
 const freshTurn = (turns) => turns.slice().reverse().find((x) => x.requests > 0);
 const cacheEnd = (turn) => turn.cacheTtlMs === null ? NaN : new Date(turn.lastAt || turn.at).getTime() + (turn.cacheTtlMs ?? 3600e3);
