@@ -5,7 +5,7 @@ const modelKey = ref => ref && `${ref.providerID}/${ref.id}`;
 const projectName = dir => dir.replace(/[\\/]+$/, '').split(/[\\/]/).at(-1) || dir;
 const pathKey = dir => dir.replaceAll('\\', '/').normalize('NFC');
 const articles = ['input', 'cacheRead', 'cacheWrite1h', 'cacheWrite5m', 'cacheWriteUnknown', 'output', 'thinking',
-  'usdInput', 'usdCacheRead', 'usdCacheWrite1h', 'usdCacheWrite5m', 'usdCacheWriteUnknown', 'usdOutput', 'usdThinking', 'usd', 'requests'];
+  'usdInput', 'usdCacheRead', 'usdCacheWrite1h', 'usdCacheWrite5m', 'usdCacheWriteUnknown', 'usdOutput', 'usdThinking', 'usdMiss', 'usd', 'requests'];
 const totals = () => Object.fromEntries(articles.map(k => [k, 0]));
 const add = (a, b) => { for (const k of articles) a[k] += b[k] ?? 0; };
 
@@ -23,8 +23,26 @@ const sol = [
 const apiRates = { 'openai/gpt-6.2-astra': astra, 'openai/gpt-6.3-astra': astra, 'openai/gpt-6.2-sol': sol };
 // How long a provider keeps the prompt cached when its receipt does not say: the user's figure for every calculation.
 const cacheLife = { openai: 30 * 60e3, 'claude-agent': 60 * 60e3, anthropic: 60 * 60e3 };
+// The table's denominator, as in Claude Code: about 967K of a million-token window, the window itself for a smaller one.
+const compactAt = limit => (limit >= 1000000 ? 967000 : limit);
+// A model under a name without a version — Claude Agent's "opus" — is named as its request in Claude Code's log says,
+// "claude-opus-5-5" as "opus 5.5", else as the provider's catalog names it.
+const claudeName = id => id?.replace(/^claude-/, '').replace(/-(\d+)-(\d+)$/, ' $1.$2').replace(/-(\d+)$/, ' $1');
+const labelOf = (receipt, model) => receipt.name ?? claudeName(receipt.claude?.model)
+  ?? (/\d/.test(receipt.model.id) ? receipt.model.id : model?.name?.toLowerCase().replace(/^claude /, '') ?? receipt.model.id);
 
 function price(receipt, model, overrides) {
+  const calls = receipt.claude?.calls;
+  if (calls) {
+    // A step of several calls: each is priced as the request it was; the table is the step's, its last call's prompt.
+    const parts = calls.map(call => price({ ...receipt, tokens: call.tokens, cost: undefined, claude: call }, model, overrides));
+    const t = totals();
+    for (const p of parts) add(t, p.t);
+    t.requests = 1;
+    const u = receipt.tokens;
+    return { t, input: u.input + u.cache.read + u.cache.write, unreported: false,
+      totalUnknown: parts.some(p => p.totalUnknown), articlesUnknown: parts.some(p => p.articlesUnknown) };
+  }
   const u = receipt.tokens;
   const input = u.input + u.cache.read + u.cache.write;
   const key = modelKey(receipt.model);
@@ -61,12 +79,15 @@ function price(receipt, model, overrides) {
     t.usdThinking = t.thinking * tier.output / 1e6;
     t.usd = t.usdInput + t.usdCacheRead + t.usdCacheWrite1h + t.usdCacheWrite5m + t.usdCacheWriteUnknown + t.usdOutput;
   }
+  // A miss is priced by its own request's rates: two models of one turn have different ones.
+  const read = detailed ? details.rates.read : tier?.cache.read;
+  if (details?.miss && Number.isFinite(read)) t.usdMiss = t.usdCacheWrite1h + t.usdCacheWrite5m - details.miss * read / 1e6;
   t.usd += details?.searchUSD ?? 0;
   // A positive source amount wins for the total. Never invent its breakdown.
   const different = Number.isFinite(receipt.cost) && receipt.cost > 0 && Math.abs(receipt.cost - t.usd) > 1e-8;
   if (different) t.usd = receipt.cost;
   const known = Boolean(tier || detailed);
-  return { t, input, unreported, tier: detailed ? undefined : tier, estimate: known && !(receipt.cost > 0) && t.usd > 0,
+  return { t, input, unreported, tier: detailed ? undefined : tier,
     totalUnknown: !known && !(receipt.cost > 0), articlesUnknown: !known || different };
 }
 
@@ -107,15 +128,16 @@ function projectSession(info, messages, extra, { cutoff = 0, rates = {}, models 
       dest.usd += priced.t.usd;
       dest.requests++;
       dest.unknownPrice ||= priced.totalUnknown;
-      dest.estimatedPrice ||= priced.estimate;
       dest.totals.unknownArticles ||= priced.articlesUnknown;
       for (const tool of receipt.tools ?? []) dest.tools[tool] = (dest.tools[tool] ?? 0) + 1;
     }
     if (!actor.lastAt || iso(receipt.at) >= actor.lastAt) {
-      Object.assign(actor, { lastAt: iso(receipt.at), model: receipt.name ?? receipt.model.id, effort: receipt.model.variant ?? '', table: priced.input,
-        compactAt: receipt.compactAt ?? null, contextSize: receipt.inputLimit ?? model?.limit?.input ?? model?.limit?.context ?? null });
+      const size = receipt.inputLimit ?? model?.limit?.input ?? model?.limit?.context ?? null;
+      Object.assign(actor, { lastAt: iso(receipt.at), model: labelOf(receipt, model), effort: receipt.model.variant ?? '', table: priced.input,
+        compactAt: size ? compactAt(size) : null, contextSize: size });
       if (actor === owner) {
-        const key = `${receipt.sessionID}:${name}`, d = receipt.claude;
+        // A step of several calls entered the cache as its last call did.
+        const key = `${receipt.sessionID}:${name}`, d = receipt.claude?.calls?.at(-1) ?? receipt.claude;
         if (u.cache.write) {
           const ttl = d?.one === u.cache.write ? 3600000 : d?.five === u.cache.write ? 300000 : null;
           cacheWindows.set(key, ttl);
@@ -131,9 +153,9 @@ function projectSession(info, messages, extra, { cutoff = 0, rates = {}, models 
         } else { delete actor.entryLive; delete actor.entryCold; }
       }
     }
-    if (receipt.claude?.miss) for (const dest of new Set([owner, actor])) {
-      dest.missTokens = (dest.missTokens ?? 0) + receipt.claude.miss;
-      if (receipt.claude.reason) (dest.missReasons ??= []).push({ type: receipt.claude.reason, cache_missed_input_tokens: receipt.claude.miss });
+    for (const d of receipt.claude?.calls ?? [receipt.claude]) if (d?.miss) for (const dest of new Set([owner, actor])) {
+      dest.missTokens = (dest.missTokens ?? 0) + d.miss;
+      if (d.reason) (dest.missReasons ??= []).push({ type: d.reason, cache_missed_input_tokens: d.miss });
     }
     if (priced.totalUnknown) unpriced[name] = (unpriced[name] ?? 0) + 1;
   }
@@ -152,7 +174,7 @@ function projectSession(info, messages, extra, { cutoff = 0, rates = {}, models 
     if (!turn && at >= cutoff) turn = open({ id: m.id, text: 'Служебный запрос OpenCode', time: m.time });
     const currentWindow = m.id === measuredMessage && modelKey(window?.model) === modelKey(m.model) ? window : null;
     apply(turn, { id: m.id, sessionID: info.id, model: m.model, at, tokens: m.tokens, cost: m.cost, inputLimit: currentWindow?.limit,
-      serviceTier: m.native?.serviceTier ?? m.native?.openai?.serviceTier, claude: details[m.id], compactAt: currentWindow?.compactionTrigger, tools: (m.content ?? []).filter(p => p.type === 'tool').map(p => p.name) });
+      serviceTier: m.native?.serviceTier ?? m.native?.openai?.serviceTier, claude: details[m.id], tools: (m.content ?? []).filter(p => p.type === 'tool').map(p => p.name) });
   }
   for (const receipt of [...extra].sort((a, b) => a.at - b.at)) apply(owners.get(receipt.publicTurn), receipt);
   const visible = turns.filter(t => t.requests || Date.parse(t.at) >= cutoff);
@@ -168,6 +190,19 @@ function projectSession(info, messages, extra, { cutoff = 0, rates = {}, models 
     turns: visible, totals: total, usd: total.usd, requests: total.requests, ...(childEntry ? { childEntry } : {}) }, unpriced };
 }
 
+// What the thread's next request pays to enter it, as the table's cache column shows it: the table read from the cache while the
+// cache lives, written anew once it has expired; an old thread whose turns had a reviewer adds the next review's first request,
+// and without the reviewer's price the sum is partial.
+function entryOf(thread, now) {
+  const turn = thread.turns.findLast(t => t.requests > 0);
+  const until = !turn || turn.cacheTtlMs === null ? NaN : Date.parse(turn.lastAt || turn.at) + (turn.cacheTtlMs ?? 3600e3);
+  if (!Number.isFinite(until)) return;
+  const live = until > now, own = live ? turn.entryLive : turn.entryCold;
+  if (own == null) return;
+  const kid = thread.childEntry;
+  return { usd: own + (kid ? (Date.parse(kid.until) > now ? kid.warm : kid.cold) : 0), live, until, partial: !!turn.partialEntry && !kid };
+}
+
 // What the table needs from a message of a deleted thread: its place in the turns, its text, its counters and the names of its tools.
 const slim = m => ({ type: m.type, id: m.id, time: m.time, text: m.text, description: m.description,
   metadata: { judgeSeed: m.metadata?.judgeSeed, judgeAutomatic: m.metadata?.judgeAutomatic },
@@ -180,4 +215,4 @@ const claudeRequests = messages => messages.filter(m => m.model?.providerID === 
   refs: (m.content ?? []).map(p => p.native).filter(v => v?.messageID && v?.sessionID).map(({ messageID, sessionID }) => ({ messageID, sessionID })) }))
   .filter(r => r.refs.length);
 
-module.exports = { projectSession, modelKey, pathKey, projectName, slim, claudeRequests };
+module.exports = { projectSession, entryOf, modelKey, pathKey, projectName, slim, claudeRequests };
