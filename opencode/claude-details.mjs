@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import readline from 'node:readline';
-import { PRICES, WEB_SEARCH_USD, normalizeModel } from '../scripts/usage-lib.mjs';
+import { PRICES, WEB_SEARCH_USD, normalizeModel, isRealRequest, missCheck, tableSize } from '../scripts/usage-lib.mjs';
 
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const FIELDS = ['in', 'read', 'w5m', 'w1h', 'out'];
@@ -40,38 +40,54 @@ export async function claudeDetails(requests, directory = path.join(process.env.
       const file = path.join(directory, d.name, `${sid}.jsonl`);
       if (!fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) continue;
       const stream = fs.createReadStream(file);
+      // A miss is counted as the VS Code collector counts it: against the table of the journal's previous request.
+      const misses = new Map();
+      let table = 0;
       try {
         for await (const line of readline.createInterface({ input: stream, crlfDelay: Infinity })) {
           if (!line.includes('"assistant"')) continue;
           let row;
           try { row = JSON.parse(line); } catch { continue; }
-          const owner = ids.get(row.uuid);
-          if (!owner || row.type !== 'assistant' || row.sessionId !== sid || !row.message?.usage) continue;
+          if (row.type !== 'assistant' || !row.message?.usage) continue;
           const key = row.requestId ?? row.message.id ?? row.uuid;
+          if (isRealRequest(row) && !misses.has(key)) {
+            misses.set(key, missCheck(table, row.message.usage));
+            table = tableSize(row.message.usage);
+          }
+          const owner = ids.get(row.uuid);
+          if (!owner || row.sessionId !== sid) continue;
           if (!hits.has(owner)) hits.set(owner, new Map());
           hits.get(owner).set(key, { name: normalizeModel(row.message.model), u: row.message.usage,
-            miss: row.message.prompt_cache?.miss_recache_tokens ?? row.prompt_cache?.miss_recache_tokens,
-            reason: row.message.diagnostics?.cache_miss_reason?.type });
+            miss: misses.get(key), reason: row.message.diagnostics?.cache_miss_reason?.type });
         }
       } finally { stream.destroy(); }
     }
   }
   const result = {};
   for (const r of requests) {
-    const records = hits.get(r.id);
-    if (records?.size !== 1) continue; // An aggregate with several internal calls has no unique write price.
-    const [{ name, u, miss, reason }] = records.values();
+    const records = [...(hits.get(r.id)?.values() ?? [])];
     const t = r.tokens;
-    if (!t || u.input_tokens !== t.input || u.cache_read_input_tokens !== t.cache.read ||
-      u.cache_creation_input_tokens !== t.cache.write || u.output_tokens !== t.output + t.reasoning) continue;
-    const one = u.cache_creation?.ephemeral_1h_input_tokens ?? 0, five = u.cache_creation?.ephemeral_5m_input_tokens ?? 0;
-    if (one + five !== t.cache.write) continue;
-    const rates = ratesOf(name, t, u.speed === 'fast', u.inference_geo === 'us' ? 1.1 : 1);
-    const searches = u.server_tool_use?.web_search_requests;
-    result[r.id] = { model: name, one, five,
-      ...(Number.isInteger(searches) && searches > 0 ? { searchUSD: searches * WEB_SEARCH_USD } : {}),
-      ...(Number.isInteger(miss) && miss > 0 && miss <= one + five ? { miss, reason } : {}),
-      ...(rates ? { rates } : {}) };
+    if (!records.length || !t) continue;
+    // OpenCode reports a step of several calls by its last call's prompt and the output of all of them.
+    const last = records.at(-1).u, output = records.reduce((n, x) => n + x.u.output_tokens, 0);
+    if (last.input_tokens !== t.input || last.cache_read_input_tokens !== t.cache.read ||
+      last.cache_creation_input_tokens !== t.cache.write || output !== t.output + t.reasoning) continue;
+    const calls = records.map(({ name, u, miss, reason }) => {
+      const one = u.cache_creation?.ephemeral_1h_input_tokens ?? 0, five = u.cache_creation?.ephemeral_5m_input_tokens ?? 0;
+      if (one + five !== u.cache_creation_input_tokens) return null;
+      const thinking = u.output_tokens_details?.thinking_tokens ?? 0;
+      const tokens = { input: u.input_tokens, cache: { read: u.cache_read_input_tokens, write: u.cache_creation_input_tokens },
+        output: u.output_tokens - thinking, reasoning: thinking };
+      const rates = ratesOf(name, tokens, u.speed === 'fast', u.inference_geo === 'us' ? 1.1 : 1);
+      const searches = u.server_tool_use?.web_search_requests;
+      return { model: name, tokens, one, five,
+        ...(Number.isInteger(searches) && searches > 0 ? { searchUSD: searches * WEB_SEARCH_USD } : {}),
+        ...(Number.isInteger(miss) && miss > 0 && miss <= one + five ? { miss, reason } : {}),
+        ...(rates ? { rates } : {}) };
+    });
+    if (calls.includes(null)) continue;
+    // One call is the step itself, priced by OpenCode's counters; several are priced each by its own.
+    result[r.id] = calls.length === 1 ? (({ tokens, ...call }) => call)(calls[0]) : { model: calls.at(-1).model, calls };
   }
   return result;
 }

@@ -17,5 +17,6 @@ module.exports = {
       requests: { type: 'array', items: { type: 'object' } } }, required: ['info', 'messages', 'requests'], additionalProperties: false },
       output: { type: 'object' } },
   },
-  events: { updated: { schema: empty } },
+  // `kept` is when the server last wrote a new name into a saved copy of a thread.
+  events: { updated: { schema: { type: 'object', properties: { kept: { type: 'integer' } }, additionalProperties: false } } },
 };

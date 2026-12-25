@@ -226,7 +226,7 @@ let busy = new Set();
 let tickTimer = 0;
 
 const usd = (n) => '$' + (n >= 100 ? n.toFixed(0) : n >= 10 ? n.toFixed(1) : n.toFixed(2));
-const amount = (n, unknown, estimate) => (estimate && n ? '≈' : '') + (unknown ? (n ? `${usd(n)} + ?` : 'н/д') : usd(n));
+const amount = (n, unknown) => (unknown ? (n ? `${usd(n)} + ?` : 'н/д') : usd(n));
 const tok = (n) => n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(n >= 1e5 ? 0 : 1) + 'K' : String(n);
 const p2 = (x) => String(x).padStart(2, '0');
 const when = (iso) => { const d = new Date(iso); return `${p2(d.getDate())}.${p2(d.getMonth() + 1)} ${p2(d.getHours())}:${p2(d.getMinutes())}`; };
@@ -426,7 +426,7 @@ function selection(thread, since, q) {
     missTokens += x.missTokens || 0;
   }
   sum.missTokens = missTokens;
-  return { sum, usd: usdTotal, unknownPrice: turns.some(x => x.unknownPrice), estimate: turns.some(x => x.estimatedPrice), turns, matched: !q || titleHit || turns.length > 0 };
+  return { sum, usd: usdTotal, unknownPrice: turns.some(x => x.unknownPrice), turns, matched: !q || titleHit || turns.length > 0 };
 }
 
 // A thread without a generated title is still recognisable by how it started.
@@ -472,7 +472,7 @@ function sumOf(list) {
     for (const k of Object.keys(acc)) acc[k] += t.window.sum[k] || 0;
     usd += t.window.usd;
   }
-  return { sum: acc, usd, unknownPrice: list.some(t => t.window.unknownPrice), estimate: list.some(t => t.window.estimate) };
+  return { sum: acc, usd, unknownPrice: list.some(t => t.window.unknownPrice) };
 }
 
 // Итог в тех же колонках, что и строки выше: подпись, деньги, статьи. Дата, кеш,
@@ -482,7 +482,7 @@ function totalsRow(total, label, grand) {
   return `<div class="tot${grand ? ' grand' : ''}">
     <span></span>
     <span class="lbl">${esc(label)}</span>
-    <span class="sum">${amount(total.usd, total.unknownPrice, total.estimate)}</span>
+    <span class="sum">${amount(total.usd, total.unknownPrice)}</span>
     ${DASH}${DASH}${DASH}
     ${articleCells(sum)}
     ${DASH}
@@ -649,7 +649,7 @@ function threadRows(t) {
   const head = `<div class="tr" data-id="${esc(t.id)}">
     <span class="caret muted">${isOpen ? '▾' : '▸'}</span>
     <span class="name" title="${esc(threadName(t))}">${run ? SPIN : ''}${esc(threadName(t))}</span>
-    <span class="sum">${amount(t.window.usd, t.window.unknownPrice, t.window.estimate)}</span>
+    <span class="sum">${amount(t.window.usd, t.window.unknownPrice)}</span>
     ${run ? going(run) : `<span class="muted">${when(at)}</span>`}
     ${cacheCell(top, current, t.childEntry)}
     ${DASH}
@@ -676,7 +676,7 @@ function threadRows(t) {
     return `<div class="qr ${i === 0 ? 'first' : ''}">
     <span></span>
     <span class="name${shown ? ' open' : ''}" data-turn="${esc(key)}"${tip}><span class="clip">${x.at === run ? SPIN : ''}${esc(x.text)}</span></span>
-    <span class="sum">${amount(x.usd, x.unknownPrice, x.estimatedPrice)}</span>
+    <span class="sum">${amount(x.usd, x.unknownPrice)}</span>
     ${x.at === run ? going(run) : `<span class="muted">${when(x.at)}</span>`}
     ${DASH}
     <span class="muted">И: ${who(x)}${x.children ? `<br>П: ${who(x.children)}` : ''}</span>

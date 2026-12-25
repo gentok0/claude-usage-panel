@@ -1,5 +1,5 @@
 const contract = require('./contract.cjs');
-const { modelKey, pathKey, projectName, projectSession, slim, claudeRequests } = require('./data.cjs');
+const { entryOf, modelKey, pathKey, projectName, projectSession, slim, claudeRequests } = require('./data.cjs');
 
 // Keep only projections in memory, not copies of transcripts. Always follow
 // the server's cursor; the first page and the current project are not all history.
@@ -7,22 +7,60 @@ function sources(client, caseSensitive = true) {
   const rpc = client.rpc(contract);
   const cache = new Map();
   const normalize = d => caseSensitive ? pathKey(d) : pathKey(d).toLowerCase();
-  // Threads deleted in OpenCode, from what the panel's server saved: asked again when the list changes.
-  let baseline, archive, gone = { key: undefined, threads: [] };
-  // A listed thread the server has not saved goes to it once, from its full history; one thread at a time.
+  // Threads deleted in OpenCode, from what the panel's server saved: asked again when the list changes or the server wrote a new
+  // name into a saved copy.
+  let baseline, archive, gone = { key: undefined, threads: [] }, renamedAt = 0;
+  // A listed thread the server has not saved, or saved under an older name, goes to it once, from its full history; one thread
+  // at a time.
   const sent = new Set();
   let backlog = Promise.resolve();
-  async function snapshot(directory) {
-    if (!baseline?.cutoff) {
-      const current = await rpc.legacy({ archive: false });
-      if (current.cutoff !== baseline?.cutoff) { archive = undefined; cache.clear(); }
-      baseline = current;
+  async function start() {
+    if (baseline?.cutoff) return;
+    const current = await rpc.legacy({ archive: false });
+    if (current.cutoff !== baseline?.cutoff) { archive = undefined; cache.clear(); }
+    baseline = current;
+  }
+  const projectsOf = () => new Map(baseline.projects.map(p => [normalize(p.dir), p]));
+  async function catalog() {
+    const models = new Map((await client.model.list()).data.map(m => [modelKey(m), m]));
+    return { models, prices: JSON.stringify([...models].map(([key, m]) => [key, m.cost])) };
+  }
+  // A thread's row, read anew only when the thread, the models' prices or its running turn changed.
+  async function row(info, active, { models, prices }) {
+    const stamp = JSON.stringify([info.time.updated, info.title, info.location.directory, info.cost, info.tokens, prices]);
+    const known = cache.get(info.id);
+    if (known?.stamp === stamp && !Object.hasOwn(active, info.id)) return known.value;
+    const dir = info.location.directory;
+    // Reading the history must not open old project locations or start their MCPs.
+    const input = { sessionID: info.id };
+    const [transcript, extra, metrics] = await Promise.all([
+      client.experimental.session.export(input),
+      rpc.receipts({ ...input, directory: dir }),
+      Object.hasOwn(active, info.id) ? client.experimental.session.contextUsage(input) : Promise.resolve({ steps: [] }),
+    ]);
+    const requests = transcript.messages.filter(m => m.model?.providerID === 'claude-agent' && m.tokens &&
+      (m.time.completed ?? m.time.created) >= baseline.cutoff).map(m => ({
+      id: m.id, tokens: m.tokens, refs: (m.content ?? []).map(p => p.native).filter(v => v?.messageID && v?.sessionID)
+        .map(({ messageID, sessionID }) => ({ messageID, sessionID })),
+    })).filter(r => r.refs.length);
+    const details = requests.length ? (await rpc.claude({ requests })).details : {};
+    const value = projectSession(info, transcript.messages, extra.items,
+      { cutoff: baseline.cutoff, rates: baseline.rates, models, window: metrics.window,
+        measuredMessage: metrics.steps.at(-1)?.messageID, details });
+    const legacyProject = projectsOf().get(normalize(dir));
+    if (value && legacyProject) {
+      value.thread.project = legacyProject.key;
+      value.thread.projectLabel = legacyProject.label;
     }
-    const projectFor = new Map(baseline.projects.map(p => [normalize(p.dir), p]));
+    cache.set(info.id, { stamp, value });
+    return value;
+  }
+  async function snapshot(directory) {
+    await start();
+    const projectFor = projectsOf();
     const active = await client.session.active();
     const found = new Map(), listed = new Set();
-    const models = new Map((await client.model.list()).data.map(m => [modelKey(m), m]));
-    const prices = JSON.stringify([...models].map(([key, m]) => [key, m.cost]));
+    const known = await catalog(), { models, prices } = known;
     let cursor;
     do {
       const page = await client.session.list(cursor ? { limit: 100, cursor } : { limit: 100, order: 'desc' });
@@ -30,36 +68,12 @@ function sources(client, caseSensitive = true) {
         listed.add(info.id);
         if (info.metadata?.judgeOwner || info.time.updated < baseline.cutoff) continue;
         found.set(info.id, info);
-        const stamp = JSON.stringify([info.time.updated, info.title, info.location.directory, info.cost, info.tokens, prices]);
-        if (cache.get(info.id)?.stamp === stamp && !Object.hasOwn(active, info.id)) continue;
-        const dir = info.location.directory;
-        // Reading the history must not open old project locations or start their MCPs.
-        const input = { sessionID: info.id };
-        const [transcript, extra, metrics] = await Promise.all([
-          client.experimental.session.export(input),
-          rpc.receipts({ ...input, directory: dir }),
-          Object.hasOwn(active, info.id) ? client.experimental.session.contextUsage(input) : Promise.resolve({ steps: [] }),
-        ]);
-        const requests = transcript.messages.filter(m => m.model?.providerID === 'claude-agent' && m.tokens &&
-          (m.time.completed ?? m.time.created) >= baseline.cutoff).map(m => ({
-          id: m.id, tokens: m.tokens, refs: (m.content ?? []).map(p => p.native).filter(v => v?.messageID && v?.sessionID)
-            .map(({ messageID, sessionID }) => ({ messageID, sessionID })),
-        })).filter(r => r.refs.length);
-        const details = requests.length ? (await rpc.claude({ requests })).details : {};
-        const value = projectSession(info, transcript.messages, extra.items,
-          { cutoff: baseline.cutoff, rates: baseline.rates, models, window: metrics.window,
-            measuredMessage: metrics.steps.at(-1)?.messageID, details });
-        const legacyProject = projectFor.get(normalize(dir));
-        if (value && legacyProject) {
-          value.thread.project = legacyProject.key;
-          value.thread.projectLabel = legacyProject.label;
-        }
-        cache.set(info.id, { stamp, value });
+        await row(info, active, known);
       }
       cursor = page.cursor?.next;
     } while (cursor);
     for (const id of cache.keys()) if (!found.has(id)) cache.delete(id);
-    const key = JSON.stringify([[...listed].sort(), prices, baseline.cutoff]);
+    const key = JSON.stringify([[...listed].sort(), prices, baseline.cutoff, renamedAt]);
     if (gone.key !== key) {
       const kept = await Promise.resolve().then(() => rpc.kept({ except: [...listed] })).catch(() => ({ threads: [] }));
       gone = { key, threads: (kept.threads ?? []).map(record => {
@@ -71,7 +85,8 @@ function sources(client, caseSensitive = true) {
         return value;
       }).filter(Boolean) };
       const saved = Array.isArray(kept.saved) && new Set(kept.saved);
-      for (const [id, info] of saved ? found : []) if (!saved.has(id) && !sent.has(id)) {
+      const titles = kept.titles ?? {};
+      for (const [id, info] of saved ? found : []) if ((!saved.has(id) || (Object.hasOwn(titles, id) && titles[id] !== info.title)) && !sent.has(id)) {
         sent.add(id);
         backlog = backlog.then(async () => {
           const { messages } = await client.experimental.session.export({ sessionID: id });
@@ -97,6 +112,15 @@ function sources(client, caseSensitive = true) {
   }
   return {
     snapshot,
+    // What entering a thread costs now, for the judge's executor pill: the number of the table's cache column, from the open
+    // table's row or from the thread read once.
+    async entry(id, now = Date.now()) {
+      await start();
+      const info = await client.session.get({ sessionID: id });
+      if (!info || info.metadata?.judgeOwner) return;
+      const value = await row(info, await client.session.active(), await catalog());
+      return value ? entryOf(value.thread, now) : undefined;
+    },
     archived: async () => (archive ??= (await rpc.legacy({ archive: true })).threads),
     async attachment(file) {
       if (!file.startsWith('opencode-attachment:')) return rpc.attachment({ path: file });
@@ -107,7 +131,10 @@ function sources(client, caseSensitive = true) {
       if (!found) throw new Error('В источнике OpenCode нет этого вложения');
       return { name: found.name ?? found.mime, mime: found.mime, data: found.data };
     },
-    onUpdate: fn => rpc.events.on('updated', fn),
+    onUpdate: fn => rpc.events.on('updated', data => {
+      if (Number.isInteger(data?.kept)) renamedAt = data.kept;
+      return fn(data);
+    }),
   };
 }
 module.exports = { sources };

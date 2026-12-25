@@ -33,6 +33,19 @@ function store(name, value) {
   try { localStorage.setItem(`claude-usage-panel.${name}`, value); } catch {}
 }
 
+// OpenCode's own copy handler of the cut path under the composer puts the whole path on the clipboard. The panel selects the
+// path, copies it into a clipboard object of its own — the system clipboard stays as it was — and puts the selection back.
+function wholePath(shown) {
+  const selection = window.getSelection();
+  const kept = selection.rangeCount ? selection.getRangeAt(0).cloneRange() : null;
+  const clipboard = new DataTransfer();
+  selection.selectAllChildren(shown);
+  shown.dispatchEvent(new ClipboardEvent('copy', { clipboardData: clipboard, bubbles: true, cancelable: true }));
+  selection.removeAllRanges();
+  if (kept) selection.addRange(kept);
+  return clipboard.getData('text/plain') || undefined;
+}
+
 module.exports = Plugin.define({
   setup(ctx) {
     const [opened, setOpened] = createSignal(remembered('opened', false));
@@ -107,6 +120,21 @@ module.exports = Plugin.define({
       };
       const status = e => { if (!disposed) error.textContent = `Расход: ${e.message}`; };
       const selectedClient = () => ctx.sessions.current()?.server.client ?? ctx.client;
+      // A new thread's page has no session, and OpenCode names no folder for it: the folder is the path the page shows under the
+      // composer. A narrow window cuts that path with "…". OpenCode builds that row anew for each folder, so the whole path is
+      // copied once per row and cut.
+      const [draft, setDraft] = createSignal();
+      let copied = {};
+      const poll = setInterval(() => {
+        const shown = ctx.sessions.current() ? null : document.querySelector('[data-slot="new-session-location-path"]');
+        let folder = shown?.textContent.trim() || undefined;
+        if (folder?.includes('…')) {
+          if (copied.row !== shown || copied.cut !== folder) copied = { row: shown, cut: folder, path: wholePath(shown) };
+          folder = copied.path;
+        }
+        if (folder !== draft()) setDraft(() => folder);
+      }, 1000);
+      const place = () => ctx.sessions.current()?.directory ?? draft();
       const font = FONTS[ctx.desktop?.os] ?? FONTS.macos;
       const theme = () => {
         const dark = ctx.appearance.mode() === 'dark';
@@ -141,10 +169,10 @@ module.exports = Plugin.define({
               post({ kind: 'source' });
             }
             const current = ctx.sessions.current();
-            const directory = current?.directory;
+            const directory = place();
             const value = await data.snapshot(directory);
             if (disposed || !opened()) return;
-            if (client !== selectedClient() || current?.key !== ctx.sessions.current()?.key || directory !== ctx.sessions.current()?.directory) { dirty = true; continue; }
+            if (client !== selectedClient() || current?.key !== ctx.sessions.current()?.key || directory !== place()) { dirty = true; continue; }
             post({ kind: 'live', data: value.data });
             post({ kind: 'busy', ids: value.ids });
             if (reveal) { post({ kind: 'reveal', id: reveal }); reveal = undefined; }
@@ -192,12 +220,23 @@ module.exports = Plugin.define({
         if (opened()) void refresh(); else toggle();
       };
       window.addEventListener('claude-usage-panel:show', showThread);
+      // The judge's executor pill asks what entering its thread costs. With the table open the answer is the table's own row,
+      // with it closed — a source of the pill's own, kept while the server stays the same.
+      let quiet;
+      const entryAsked = event => {
+        const { id, reply } = event.detail ?? {};
+        if (typeof id !== 'string' || typeof reply !== 'function') return;
+        const client = selectedClient();
+        if (quiet?.client !== client) quiet = { client, source: sources(client, ctx.desktop?.os === 'linux') };
+        (client === currentClient && data ? data : quiet.source).entry(id).then(reply, status);
+      };
+      window.addEventListener('claude-usage-panel:entry', entryAsked);
       // The frame itself runs no scripts. Its trusted, bundled renderer gets
       // the frame's document; no conversation data is embedded in HTML.
       frame.srcdoc = markup;
       createEffect(() => {
         const shown = opened();
-        ctx.sessions.current()?.directory;
+        place();
         selectedClient();
         theme();
         button.textContent = shown ? 'Расход ▾' : 'Расход ▴';
@@ -211,7 +250,8 @@ module.exports = Plugin.define({
           timer = setInterval(refresh, 3000); // recover missed events and service restarts
         } else { closePreview(); unsubscribe?.(); unsubscribe = undefined; currentClient = undefined; }
       });
-      onCleanup(() => { disposed = true; clearInterval(timer); closePreview(); unsubscribe?.(); window.removeEventListener('claude-usage-panel:show', showThread); });
+      onCleanup(() => { disposed = true; clearInterval(timer); clearInterval(poll); closePreview(); unsubscribe?.(); window.removeEventListener('claude-usage-panel:show', showThread);
+        window.removeEventListener('claude-usage-panel:entry', entryAsked); });
       return container;
     } });
   },

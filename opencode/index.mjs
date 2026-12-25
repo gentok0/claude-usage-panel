@@ -61,11 +61,13 @@ export default {
     // A thread deleted in OpenCode keeps its spend: the panel saves what the table needs for the thread and adds it to what it
     // saved before, so the turns a compaction took from OpenCode's context stay too.
     const saving = new Map();
+    // The last name each thread got while this server runs: a save that read the thread before its rename keeps the new name.
+    const names = new Map();
     function save(info, messages, requests) {
       const next = (saving.get(info.id) ?? Promise.resolve()).then(async () => {
         const file = path.join(keptDir, hash(info.id) + '.json');
         const old = JSON.parse(await fs.readFile(file, 'utf8').catch(absent) ?? 'null');
-        const record = { info: { id: info.id, title: info.title, time: info.time, location: { directory: info.location.directory } },
+        const record = { info: { id: info.id, title: names.get(info.id) ?? info.title, time: info.time, location: { directory: info.location.directory } },
           messages: byKey(old?.messages, messages.map(slim), m => m.id ?? `${m.type}:${m.time?.created}`),
           receipts: byKey(old?.receipts, await receiptsOf(info.id, info.location.directory), r => `${r.sessionID}:${r.id}`),
           details: { ...old?.details, ...(requests.length ? await claudeDetails(requests) : {}) } };
@@ -75,6 +77,26 @@ export default {
         await fs.rename(tmp, file);
       }).catch(() => {});
       saving.set(info.id, next);
+      return next;
+    }
+    // A new name goes into the saved copy at once and from the event itself: by the time the thread could be read it may be gone.
+    // Only the thread's own project writes the copy, as with a turn's end: two servers rewriting one file could lose the turns
+    // one of them saved. Null when there is no saved copy yet, false when the copy is another project's.
+    function retitle(sessionID, title) {
+      names.set(sessionID, title);
+      const next = (saving.get(sessionID) ?? Promise.resolve()).then(async () => {
+        const file = path.join(keptDir, hash(sessionID) + '.json');
+        const record = JSON.parse(await fs.readFile(file, 'utf8').catch(absent) ?? 'null');
+        if (!record) return null;
+        const dir = record.info.location.directory;
+        if (await fs.realpath(dir).catch(() => dir) !== await here) return false;
+        record.info.title = title;
+        const tmp = `${file}.${randomUUID()}.tmp`;
+        await fs.writeFile(tmp, JSON.stringify(record), { mode: 0o600 });
+        await fs.rename(tmp, file);
+        return true;
+      });
+      saving.set(sessionID, next.catch(() => {}));
       return next;
     }
     // A turn's end comes without a directory and reaches the server of every open project: the thread's own project saves it.
@@ -96,16 +118,19 @@ export default {
       receipts: async ({ sessionID, directory }) => ({ items: await receiptsOf(sessionID, directory) }),
       // The subscriptions' percentages the judge saw last: Claude's with its answers, ChatGPT's by its report. Without the judge, none.
       limits: async () => ({ limits: JSON.parse(await fs.readFile(path.join(state, 'claude-judge', 'limits.json'), 'utf8').catch(absent) ?? '{}') }),
-      // The saved threads OpenCode no longer has, and which of the ones it still has are saved: the window names those it lists.
+      // The saved threads OpenCode no longer has, and which of the ones it still has are saved and under which name: the window
+      // names those it lists.
       kept: async ({ except }) => {
         const listed = new Set(except);
-        const threads = [], saved = [];
+        const threads = [], saved = [], titles = {};
         for (const name of (await fs.readdir(keptDir).catch(absent) ?? []).filter(n => n.endsWith('.json'))) {
           const record = JSON.parse(await fs.readFile(path.join(keptDir, name), 'utf8'));
-          if (listed.has(record.info.id)) saved.push(record.info.id);
-          else threads.push(record);
+          if (listed.has(record.info.id)) {
+            saved.push(record.info.id);
+            titles[record.info.id] = record.info.title;
+          } else threads.push(record);
         }
-        return { threads, saved };
+        return { threads, saved, titles };
       },
       // A thread with no turn end since the panel began saving threads: the window sends it from its full history.
       keep: async ({ info, messages, requests }) => {
@@ -130,10 +155,17 @@ export default {
     });
     const controller = new AbortController();
     const events = ctx.event.subscribe({ types: ['session.step.ended', 'session.usage.updated', 'session.execution.started',
-      'session.execution.succeeded', 'session.execution.failed', 'session.execution.interrupted', 'session.inbox.delivered'], signal: controller.signal });
+      'session.execution.succeeded', 'session.execution.failed', 'session.execution.interrupted', 'session.inbox.delivered', 'session.renamed'],
+      signal: controller.signal });
     const listen = (async () => {
       for await (const event of events) {
         if (turnEnds.has(event.type) && event.data?.sessionID) void keep(event.data.sessionID).catch(() => {});
+        // A thread deleted after a rename shows the new name: the window rereads the saved copies when told one of them changed.
+        if (event.type === 'session.renamed' && event.data?.sessionID && typeof event.data.title === 'string') {
+          const written = await retitle(event.data.sessionID, event.data.title).catch(() => false);
+          if (written) await rpc.events.emit('updated', { kept: Date.now() });
+          else if (written === null) void keep(event.data.sessionID).catch(() => {});
+        }
         if (event.location?.directory === ctx.location.directory) await rpc.events.emit('updated', {});
       }
     })();

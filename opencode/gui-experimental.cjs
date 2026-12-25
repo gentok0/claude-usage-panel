@@ -40,7 +40,7 @@ var require_contract = __commonJS((exports2, module2) => {
         output: { type: "object" }
       }
     },
-    events: { updated: { schema: empty } }
+    events: { updated: { schema: { type: "object", properties: { kept: { type: "integer" } }, additionalProperties: false } } }
   };
 });
 
@@ -65,6 +65,7 @@ var require_data = __commonJS((exports2, module2) => {
     "usdCacheWriteUnknown",
     "usdOutput",
     "usdThinking",
+    "usdMiss",
     "usd",
     "requests"
   ];
@@ -83,7 +84,26 @@ var require_data = __commonJS((exports2, module2) => {
   ];
   var apiRates = { "openai/gpt-6.2-astra": astra, "openai/gpt-6.3-astra": astra, "openai/gpt-6.2-sol": sol };
   var cacheLife = { openai: 30 * 60000, "claude-agent": 60 * 60000, anthropic: 60 * 60000 };
+  var compactAt = (limit) => limit >= 1e6 ? 967000 : limit;
+  var claudeName = (id) => id?.replace(/^claude-/, "").replace(/-(\d+)-(\d+)$/, " $1.$2").replace(/-(\d+)$/, " $1");
+  var labelOf = (receipt, model) => receipt.name ?? claudeName(receipt.claude?.model) ?? (/\d/.test(receipt.model.id) ? receipt.model.id : model?.name?.toLowerCase().replace(/^claude /, "") ?? receipt.model.id);
   function price(receipt, model, overrides) {
+    const calls = receipt.claude?.calls;
+    if (calls) {
+      const parts = calls.map((call) => price({ ...receipt, tokens: call.tokens, cost: undefined, claude: call }, model, overrides));
+      const t2 = totals();
+      for (const p of parts)
+        add(t2, p.t);
+      t2.requests = 1;
+      const u2 = receipt.tokens;
+      return {
+        t: t2,
+        input: u2.input + u2.cache.read + u2.cache.write,
+        unreported: false,
+        totalUnknown: parts.some((p) => p.totalUnknown),
+        articlesUnknown: parts.some((p) => p.articlesUnknown)
+      };
+    }
     const u = receipt.tokens;
     const input = u.input + u.cache.read + u.cache.write;
     const key = modelKey(receipt.model);
@@ -129,6 +149,9 @@ var require_data = __commonJS((exports2, module2) => {
       t.usdThinking = t.thinking * tier.output / 1e6;
       t.usd = t.usdInput + t.usdCacheRead + t.usdCacheWrite1h + t.usdCacheWrite5m + t.usdCacheWriteUnknown + t.usdOutput;
     }
+    const read = detailed ? details.rates.read : tier?.cache.read;
+    if (details?.miss && Number.isFinite(read))
+      t.usdMiss = t.usdCacheWrite1h + t.usdCacheWrite5m - details.miss * read / 1e6;
     t.usd += details?.searchUSD ?? 0;
     const different = Number.isFinite(receipt.cost) && receipt.cost > 0 && Math.abs(receipt.cost - t.usd) > 0.00000001;
     if (different)
@@ -139,7 +162,6 @@ var require_data = __commonJS((exports2, module2) => {
       input,
       unreported,
       tier: detailed ? undefined : tier,
-      estimate: known && !(receipt.cost > 0) && t.usd > 0,
       totalUnknown: !known && !(receipt.cost > 0),
       articlesUnknown: !known || different
     };
@@ -201,22 +223,22 @@ var require_data = __commonJS((exports2, module2) => {
         dest.usd += priced.t.usd;
         dest.requests++;
         dest.unknownPrice ||= priced.totalUnknown;
-        dest.estimatedPrice ||= priced.estimate;
         dest.totals.unknownArticles ||= priced.articlesUnknown;
         for (const tool of receipt.tools ?? [])
           dest.tools[tool] = (dest.tools[tool] ?? 0) + 1;
       }
       if (!actor.lastAt || iso(receipt.at) >= actor.lastAt) {
+        const size = receipt.inputLimit ?? model?.limit?.input ?? model?.limit?.context ?? null;
         Object.assign(actor, {
           lastAt: iso(receipt.at),
-          model: receipt.name ?? receipt.model.id,
+          model: labelOf(receipt, model),
           effort: receipt.model.variant ?? "",
           table: priced.input,
-          compactAt: receipt.compactAt ?? null,
-          contextSize: receipt.inputLimit ?? model?.limit?.input ?? model?.limit?.context ?? null
+          compactAt: size ? compactAt(size) : null,
+          contextSize: size
         });
         if (actor === owner) {
-          const key2 = `${receipt.sessionID}:${name}`, d = receipt.claude;
+          const key2 = `${receipt.sessionID}:${name}`, d = receipt.claude?.calls?.at(-1) ?? receipt.claude;
           if (u.cache.write) {
             const ttl = d?.one === u.cache.write ? 3600000 : d?.five === u.cache.write ? 300000 : null;
             cacheWindows.set(key2, ttl);
@@ -234,12 +256,13 @@ var require_data = __commonJS((exports2, module2) => {
           }
         }
       }
-      if (receipt.claude?.miss)
-        for (const dest of new Set([owner, actor])) {
-          dest.missTokens = (dest.missTokens ?? 0) + receipt.claude.miss;
-          if (receipt.claude.reason)
-            (dest.missReasons ??= []).push({ type: receipt.claude.reason, cache_missed_input_tokens: receipt.claude.miss });
-        }
+      for (const d of receipt.claude?.calls ?? [receipt.claude])
+        if (d?.miss)
+          for (const dest of new Set([owner, actor])) {
+            dest.missTokens = (dest.missTokens ?? 0) + d.miss;
+            if (d.reason)
+              (dest.missReasons ??= []).push({ type: d.reason, cache_missed_input_tokens: d.miss });
+          }
       if (priced.totalUnknown)
         unpriced[name] = (unpriced[name] ?? 0) + 1;
     }
@@ -275,7 +298,6 @@ var require_data = __commonJS((exports2, module2) => {
         inputLimit: currentWindow?.limit,
         serviceTier: m.native?.serviceTier ?? m.native?.openai?.serviceTier,
         claude: details[m.id],
-        compactAt: currentWindow?.compactionTrigger,
         tools: (m.content ?? []).filter((p) => p.type === "tool").map((p) => p.name)
       });
     }
@@ -308,6 +330,17 @@ var require_data = __commonJS((exports2, module2) => {
       ...childEntry ? { childEntry } : {}
     }, unpriced };
   }
+  function entryOf(thread, now) {
+    const turn = thread.turns.findLast((t) => t.requests > 0);
+    const until = !turn || turn.cacheTtlMs === null ? NaN : Date.parse(turn.lastAt || turn.at) + (turn.cacheTtlMs ?? 3600000);
+    if (!Number.isFinite(until))
+      return;
+    const live = until > now, own = live ? turn.entryLive : turn.entryCold;
+    if (own == null)
+      return;
+    const kid = thread.childEntry;
+    return { usd: own + (kid ? Date.parse(kid.until) > now ? kid.warm : kid.cold : 0), live, until, partial: !!turn.partialEntry && !kid };
+  }
   var slim = (m) => ({
     type: m.type,
     id: m.id,
@@ -329,34 +362,75 @@ var require_data = __commonJS((exports2, module2) => {
     tokens: m.tokens,
     refs: (m.content ?? []).map((p) => p.native).filter((v) => v?.messageID && v?.sessionID).map(({ messageID, sessionID }) => ({ messageID, sessionID }))
   })).filter((r) => r.refs.length);
-  module2.exports = { projectSession, modelKey, pathKey, projectName, slim, claudeRequests };
+  module2.exports = { projectSession, entryOf, modelKey, pathKey, projectName, slim, claudeRequests };
 });
 
 // sources.cjs
 var require_sources = __commonJS((exports2, module2) => {
   var contract = require_contract();
-  var { modelKey, pathKey, projectName, projectSession, slim, claudeRequests } = require_data();
+  var { entryOf, modelKey, pathKey, projectName, projectSession, slim, claudeRequests } = require_data();
   function sources(client, caseSensitive = true) {
     const rpc = client.rpc(contract);
     const cache = new Map;
     const normalize = (d) => caseSensitive ? pathKey(d) : pathKey(d).toLowerCase();
-    let baseline, archive, gone = { key: undefined, threads: [] };
+    let baseline, archive, gone = { key: undefined, threads: [] }, renamedAt = 0;
     const sent = new Set;
     let backlog = Promise.resolve();
-    async function snapshot(directory) {
-      if (!baseline?.cutoff) {
-        const current2 = await rpc.legacy({ archive: false });
-        if (current2.cutoff !== baseline?.cutoff) {
-          archive = undefined;
-          cache.clear();
-        }
-        baseline = current2;
+    async function start() {
+      if (baseline?.cutoff)
+        return;
+      const current = await rpc.legacy({ archive: false });
+      if (current.cutoff !== baseline?.cutoff) {
+        archive = undefined;
+        cache.clear();
       }
-      const projectFor = new Map(baseline.projects.map((p) => [normalize(p.dir), p]));
+      baseline = current;
+    }
+    const projectsOf = () => new Map(baseline.projects.map((p) => [normalize(p.dir), p]));
+    async function catalog() {
+      const models = new Map((await client.model.list()).data.map((m) => [modelKey(m), m]));
+      return { models, prices: JSON.stringify([...models].map(([key, m]) => [key, m.cost])) };
+    }
+    async function row(info, active, { models, prices }) {
+      const stamp = JSON.stringify([info.time.updated, info.title, info.location.directory, info.cost, info.tokens, prices]);
+      const known = cache.get(info.id);
+      if (known?.stamp === stamp && !Object.hasOwn(active, info.id))
+        return known.value;
+      const dir = info.location.directory;
+      const input = { sessionID: info.id };
+      const [transcript, extra, metrics] = await Promise.all([
+        client.experimental.session.export(input),
+        rpc.receipts({ ...input, directory: dir }),
+        Object.hasOwn(active, info.id) ? client.experimental.session.contextUsage(input) : Promise.resolve({ steps: [] })
+      ]);
+      const requests = transcript.messages.filter((m) => m.model?.providerID === "claude-agent" && m.tokens && (m.time.completed ?? m.time.created) >= baseline.cutoff).map((m) => ({
+        id: m.id,
+        tokens: m.tokens,
+        refs: (m.content ?? []).map((p) => p.native).filter((v) => v?.messageID && v?.sessionID).map(({ messageID, sessionID }) => ({ messageID, sessionID }))
+      })).filter((r) => r.refs.length);
+      const details = requests.length ? (await rpc.claude({ requests })).details : {};
+      const value = projectSession(info, transcript.messages, extra.items, {
+        cutoff: baseline.cutoff,
+        rates: baseline.rates,
+        models,
+        window: metrics.window,
+        measuredMessage: metrics.steps.at(-1)?.messageID,
+        details
+      });
+      const legacyProject = projectsOf().get(normalize(dir));
+      if (value && legacyProject) {
+        value.thread.project = legacyProject.key;
+        value.thread.projectLabel = legacyProject.label;
+      }
+      cache.set(info.id, { stamp, value });
+      return value;
+    }
+    async function snapshot(directory) {
+      await start();
+      const projectFor = projectsOf();
       const active = await client.session.active();
       const found = new Map, listed = new Set;
-      const models = new Map((await client.model.list()).data.map((m) => [modelKey(m), m]));
-      const prices = JSON.stringify([...models].map(([key2, m]) => [key2, m.cost]));
+      const known = await catalog(), { models, prices } = known;
       let cursor;
       do {
         const page = await client.session.list(cursor ? { limit: 100, cursor } : { limit: 100, order: "desc" });
@@ -365,43 +439,14 @@ var require_sources = __commonJS((exports2, module2) => {
           if (info.metadata?.judgeOwner || info.time.updated < baseline.cutoff)
             continue;
           found.set(info.id, info);
-          const stamp = JSON.stringify([info.time.updated, info.title, info.location.directory, info.cost, info.tokens, prices]);
-          if (cache.get(info.id)?.stamp === stamp && !Object.hasOwn(active, info.id))
-            continue;
-          const dir = info.location.directory;
-          const input = { sessionID: info.id };
-          const [transcript, extra, metrics] = await Promise.all([
-            client.experimental.session.export(input),
-            rpc.receipts({ ...input, directory: dir }),
-            Object.hasOwn(active, info.id) ? client.experimental.session.contextUsage(input) : Promise.resolve({ steps: [] })
-          ]);
-          const requests = transcript.messages.filter((m) => m.model?.providerID === "claude-agent" && m.tokens && (m.time.completed ?? m.time.created) >= baseline.cutoff).map((m) => ({
-            id: m.id,
-            tokens: m.tokens,
-            refs: (m.content ?? []).map((p) => p.native).filter((v) => v?.messageID && v?.sessionID).map(({ messageID, sessionID }) => ({ messageID, sessionID }))
-          })).filter((r) => r.refs.length);
-          const details = requests.length ? (await rpc.claude({ requests })).details : {};
-          const value = projectSession(info, transcript.messages, extra.items, {
-            cutoff: baseline.cutoff,
-            rates: baseline.rates,
-            models,
-            window: metrics.window,
-            measuredMessage: metrics.steps.at(-1)?.messageID,
-            details
-          });
-          const legacyProject = projectFor.get(normalize(dir));
-          if (value && legacyProject) {
-            value.thread.project = legacyProject.key;
-            value.thread.projectLabel = legacyProject.label;
-          }
-          cache.set(info.id, { stamp, value });
+          await row(info, active, known);
         }
         cursor = page.cursor?.next;
       } while (cursor);
       for (const id of cache.keys())
         if (!found.has(id))
           cache.delete(id);
-      const key = JSON.stringify([[...listed].sort(), prices, baseline.cutoff]);
+      const key = JSON.stringify([[...listed].sort(), prices, baseline.cutoff, renamedAt]);
       if (gone.key !== key) {
         const kept = await Promise.resolve().then(() => rpc.kept({ except: [...listed] })).catch(() => ({ threads: [] }));
         gone = { key, threads: (kept.threads ?? []).map((record) => {
@@ -414,8 +459,9 @@ var require_sources = __commonJS((exports2, module2) => {
           return value;
         }).filter(Boolean) };
         const saved = Array.isArray(kept.saved) && new Set(kept.saved);
+        const titles = kept.titles ?? {};
         for (const [id, info] of saved ? found : [])
-          if (!saved.has(id) && !sent.has(id)) {
+          if ((!saved.has(id) || Object.hasOwn(titles, id) && titles[id] !== info.title) && !sent.has(id)) {
             sent.add(id);
             backlog = backlog.then(async () => {
               const { messages } = await client.experimental.session.export({ sessionID: id });
@@ -454,6 +500,14 @@ var require_sources = __commonJS((exports2, module2) => {
     }
     return {
       snapshot,
+      async entry(id, now = Date.now()) {
+        await start();
+        const info = await client.session.get({ sessionID: id });
+        if (!info || info.metadata?.judgeOwner)
+          return;
+        const value = await row(info, await client.session.active(), await catalog());
+        return value ? entryOf(value.thread, now) : undefined;
+      },
       archived: async () => archive ??= (await rpc.legacy({ archive: true })).threads,
       async attachment(file) {
         if (!file.startsWith("opencode-attachment:"))
@@ -467,7 +521,11 @@ var require_sources = __commonJS((exports2, module2) => {
           throw new Error("В источнике OpenCode нет этого вложения");
         return { name: found.name ?? found.mime, mime: found.mime, data: found.data };
       },
-      onUpdate: (fn) => rpc.events.on("updated", fn)
+      onUpdate: (fn) => rpc.events.on("updated", (data) => {
+        if (Number.isInteger(data?.kept))
+          renamedAt = data.kept;
+        return fn(data);
+      })
     };
   }
   module2.exports = { sources };
@@ -699,7 +757,7 @@ var require_renderer = __commonJS((exports2) => {
     let busy = new Set;
     let tickTimer = 0;
     const usd = (n) => "$" + (n >= 100 ? n.toFixed(0) : n >= 10 ? n.toFixed(1) : n.toFixed(2));
-    const amount = (n, unknown, estimate) => (estimate && n ? "≈" : "") + (unknown ? n ? `${usd(n)} + ?` : "н/д" : usd(n));
+    const amount = (n, unknown) => unknown ? n ? `${usd(n)} + ?` : "н/д" : usd(n);
     const tok = (n) => n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1000 ? (n / 1000).toFixed(n >= 1e5 ? 0 : 1) + "K" : String(n);
     const p2 = (x) => String(x).padStart(2, "0");
     const when = (iso) => {
@@ -878,7 +936,7 @@ var require_renderer = __commonJS((exports2) => {
         missTokens += x.missTokens || 0;
       }
       sum.missTokens = missTokens;
-      return { sum, usd: usdTotal, unknownPrice: turns.some((x) => x.unknownPrice), estimate: turns.some((x) => x.estimatedPrice), turns, matched: !q || titleHit || turns.length > 0 };
+      return { sum, usd: usdTotal, unknownPrice: turns.some((x) => x.unknownPrice), turns, matched: !q || titleHit || turns.length > 0 };
     }
     const threadName = (t) => t.title || t.turns[0] && t.turns[0].text || t.id.slice(0, 8);
     const kindOf = (media) => String(media).startsWith("image/") ? "картинка" : media === "application/pdf" ? "PDF" : "файл";
@@ -932,14 +990,14 @@ var require_renderer = __commonJS((exports2) => {
           acc[k] += t.window.sum[k] || 0;
         usd2 += t.window.usd;
       }
-      return { sum: acc, usd: usd2, unknownPrice: list.some((t) => t.window.unknownPrice), estimate: list.some((t) => t.window.estimate) };
+      return { sum: acc, usd: usd2, unknownPrice: list.some((t) => t.window.unknownPrice) };
     }
     function totalsRow(total, label, grand) {
       const { sum } = total;
       return `<div class="tot${grand ? " grand" : ""}">
     <span></span>
     <span class="lbl">${esc(label)}</span>
-    <span class="sum">${amount(total.usd, total.unknownPrice, total.estimate)}</span>
+    <span class="sum">${amount(total.usd, total.unknownPrice)}</span>
     ${DASH}${DASH}${DASH}
     ${articleCells(sum)}
     ${DASH}
@@ -1077,7 +1135,7 @@ var require_renderer = __commonJS((exports2) => {
       const head = `<div class="tr" data-id="${esc(t.id)}">
     <span class="caret muted">${isOpen ? "▾" : "▸"}</span>
     <span class="name" title="${esc(threadName(t))}">${run ? SPIN : ""}${esc(threadName(t))}</span>
-    <span class="sum">${amount(t.window.usd, t.window.unknownPrice, t.window.estimate)}</span>
+    <span class="sum">${amount(t.window.usd, t.window.unknownPrice)}</span>
     ${run ? going(run) : `<span class="muted">${when(at)}</span>`}
     ${cacheCell(top, current, t.childEntry)}
     ${DASH}
@@ -1107,7 +1165,7 @@ ${esc(f.text)}`).join("");
         return `<div class="qr ${i === 0 ? "first" : ""}">
     <span></span>
     <span class="name${shown ? " open" : ""}" data-turn="${esc(key)}"${tip}><span class="clip">${x.at === run ? SPIN : ""}${esc(x.text)}</span></span>
-    <span class="sum">${amount(x.usd, x.unknownPrice, x.estimatedPrice)}</span>
+    <span class="sum">${amount(x.usd, x.unknownPrice)}</span>
     ${x.at === run ? going(run) : `<span class="muted">${when(x.at)}</span>`}
     ${DASH}
     <span class="muted">И: ${who(x)}${x.children ? `<br>П: ${who(x.children)}` : ""}</span>
@@ -1263,6 +1321,17 @@ function store(name, value) {
     localStorage.setItem(`claude-usage-panel.${name}`, value);
   } catch {}
 }
+function wholePath(shown) {
+  const selection = window.getSelection();
+  const kept = selection.rangeCount ? selection.getRangeAt(0).cloneRange() : null;
+  const clipboard = new DataTransfer;
+  selection.selectAllChildren(shown);
+  shown.dispatchEvent(new ClipboardEvent("copy", { clipboardData: clipboard, bubbles: true, cancelable: true }));
+  selection.removeAllRanges();
+  if (kept)
+    selection.addRange(kept);
+  return clipboard.getData("text/plain") || undefined;
+}
 module.exports = Plugin.define({
   setup(ctx) {
     const [opened, setOpened] = createSignal(remembered("opened", false));
@@ -1359,6 +1428,20 @@ module.exports = Plugin.define({
           error.textContent = `Расход: ${e.message}`;
       };
       const selectedClient = () => ctx.sessions.current()?.server.client ?? ctx.client;
+      const [draft, setDraft] = createSignal();
+      let copied = {};
+      const poll = setInterval(() => {
+        const shown = ctx.sessions.current() ? null : document.querySelector('[data-slot="new-session-location-path"]');
+        let folder = shown?.textContent.trim() || undefined;
+        if (folder?.includes("…")) {
+          if (copied.row !== shown || copied.cut !== folder)
+            copied = { row: shown, cut: folder, path: wholePath(shown) };
+          folder = copied.path;
+        }
+        if (folder !== draft())
+          setDraft(() => folder);
+      }, 1000);
+      const place = () => ctx.sessions.current()?.directory ?? draft();
       const font = FONTS[ctx.desktop?.os] ?? FONTS.macos;
       const theme = () => {
         const dark = ctx.appearance.mode() === "dark";
@@ -1397,11 +1480,11 @@ module.exports = Plugin.define({
               post({ kind: "source" });
             }
             const current = ctx.sessions.current();
-            const directory = current?.directory;
+            const directory = place();
             const value = await data.snapshot(directory);
             if (disposed || !opened())
               return;
-            if (client !== selectedClient() || current?.key !== ctx.sessions.current()?.key || directory !== ctx.sessions.current()?.directory) {
+            if (client !== selectedClient() || current?.key !== ctx.sessions.current()?.key || directory !== place()) {
               dirty = true;
               continue;
             }
@@ -1469,10 +1552,21 @@ module.exports = Plugin.define({
           toggle();
       };
       window.addEventListener("claude-usage-panel:show", showThread);
+      let quiet;
+      const entryAsked = (event) => {
+        const { id, reply } = event.detail ?? {};
+        if (typeof id !== "string" || typeof reply !== "function")
+          return;
+        const client = selectedClient();
+        if (quiet?.client !== client)
+          quiet = { client, source: sources(client, ctx.desktop?.os === "linux") };
+        (client === currentClient && data ? data : quiet.source).entry(id).then(reply, status);
+      };
+      window.addEventListener("claude-usage-panel:entry", entryAsked);
       frame.srcdoc = markup;
       createEffect(() => {
         const shown = opened();
-        ctx.sessions.current()?.directory;
+        place();
         selectedClient();
         theme();
         button.textContent = shown ? "Расход ▾" : "Расход ▴";
@@ -1494,9 +1588,11 @@ module.exports = Plugin.define({
       onCleanup(() => {
         disposed = true;
         clearInterval(timer);
+        clearInterval(poll);
         closePreview();
         unsubscribe?.();
         window.removeEventListener("claude-usage-panel:show", showThread);
+        window.removeEventListener("claude-usage-panel:entry", entryAsked);
       });
       return container;
     } });
