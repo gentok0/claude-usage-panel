@@ -12,7 +12,7 @@ function sources(client, caseSensitive = true) {
   const normalize = d => caseSensitive ? pathKey(d) : pathKey(d).toLowerCase();
   // Threads deleted in OpenCode, from what the panel's server saved: asked again when the list changes or the server wrote a new
   // name into a saved copy.
-  let baseline, archive, gone = { key: undefined, threads: [] }, renamedAt = 0;
+  let baseline, archive, gone = { key: undefined, threads: [] }, renamedAt = 0, failing;
   // A listed thread the server has not saved, or saved under an older name, goes to it once, from its full history; one thread
   // at a time.
   const sent = new Set();
@@ -68,20 +68,25 @@ function sources(client, caseSensitive = true) {
     } while (cursor);
     for (const id of cache.keys()) if (!found.has(id)) cache.delete(id);
     const key = JSON.stringify([[...listed].sort(), prices, baseline.cutoff, renamedAt]);
-    // A server that does not answer — the next version is taking its place — leaves the rows as they were and is asked again.
-    const kept = gone.key !== key && await Promise.resolve().then(() => rpc().kept({ except: [...listed] })).catch(() => undefined);
+    // A server that does not answer — the next version is taking its place — leaves the rows as they were and is asked again; the
+    // caller is told since when, so that a lasting failure is seen.
+    const since = failing?.since ?? Date.now();
+    failing = undefined;
+    const kept = gone.key !== key && await Promise.resolve().then(() => rpc().kept({ except: [...listed] }))
+      .catch(e => { failing = { since, text: `удалённые треды не прочитаны: ${e?.message ?? e}` }; });
     if (kept) {
       gone = { key, threads: (kept.threads ?? []).map(record => {
         const value = projectSession(record.info, record.messages, record.receipts,
           { cutoff: baseline.cutoff, rates: baseline.rates, models, details: record.details ?? {} });
         const legacyProject = projectFor.get(normalize(record.info.location.directory));
-        if (value) value.thread.title = `${record.info.title} · удалён`;
+        // Without a name of its own the thread goes by its first message, as in the table.
+        if (value) value.thread.title = `${record.info.title || value.thread.turns[0].text} · удалён`;
         if (value && legacyProject) Object.assign(value.thread, { project: legacyProject.key, projectLabel: legacyProject.label });
         return value;
       }).filter(Boolean) };
       const saved = Array.isArray(kept.saved) && new Set(kept.saved);
       const titles = kept.titles ?? {};
-      for (const [id, info] of saved ? found : []) if ((!saved.has(id) || (Object.hasOwn(titles, id) && titles[id] !== info.title)) && !sent.has(id)) {
+      for (const [id, info] of saved ? found : []) if ((!saved.has(id) || (Object.hasOwn(titles, id) && titles[id] !== (info.title ?? ''))) && !sent.has(id)) {
         sent.add(id);
         backlog = backlog.then(async () => {
           const { messages } = await connect().experimental.session.export({ sessionID: id });
@@ -105,7 +110,7 @@ function sources(client, caseSensitive = true) {
     // The snapshot's Claude Code billing does not describe OpenCode's own providers.
     return { data: { ...baseline.dashboard, source: 'opencode', threads, unpriced, account: null, ...(limits ? { limits } : {}),
       current: current?.key ?? (directory ? pathKey(directory) : ''), currentLabel: current?.label ?? (directory ? projectName(directory) : '') },
-    ids: Object.keys(active) };
+    ids: Object.keys(active), ...(failing ? { failing } : {}) };
   }
   return {
     snapshot,

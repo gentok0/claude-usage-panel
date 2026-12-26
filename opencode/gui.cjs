@@ -122,7 +122,7 @@ module.exports = Plugin.define({
       const post = message => {
         if (ready && !disposed) frame.contentWindow.dispatchEvent(new MessageEvent('message', { data: message }));
       };
-      const status = e => { if (!disposed) error.textContent = `Расход: ${e.message}`; };
+      const status = e => { if (!disposed) error.textContent = e ? `⚠ ${e.message}` : ''; };
       // The server of the thread on screen, the app's own on a new thread's page. Its client is new after the server restarts,
       // so the panel keeps its data while the server stays the same and reads the client at each call.
       const selected = () => {
@@ -153,6 +153,7 @@ module.exports = Plugin.define({
         container.style.cssText = `background:${colors['panel-background']}`;
         grip.style.cssText = `height:6px;cursor:ns-resize;touch-action:none;border-top:1px solid ${colors['dropdown-border']}`;
         button.style.cssText = `display:block;padding:8px 10px 2px;border:0;background:none;cursor:pointer;color:${colors.foreground};font:700 13px ${font}`;
+        error.style.cssText = `padding:0 10px;color:${colors['charts-red']};font:700 13px ${font}`;
         const style = frame.contentDocument?.documentElement?.style;
         if (!style) return;
         for (const [key, value] of Object.entries({ ...colors, 'editor-font-family': font, 'editor-font-size': '13px' })) {
@@ -166,9 +167,12 @@ module.exports = Plugin.define({
       // before, the latest one of the same server.
       const showKept = () => {
         if (drawn || !ready || disposed || !opened()) return;
-        const { key } = selected();
-        const table = kept.get(`${key}\n${place() ?? ''}`) ?? [...kept].findLast(([shelf]) => shelf.startsWith(`${key}\n`))?.[1];
-        if (!table) return;
+        const { key } = selected(), folder = place(), own = `${key}\n${folder ?? ''}`;
+        const shelf = kept.has(own) ? own : [...kept.keys()].findLast(name => name.startsWith(`${key}\n`));
+        if (shelf === undefined) return;
+        const table = kept.get(shelf);
+        // This table's folder is the one seen last: fresh data for no folder would leave the table empty until the app names one.
+        if (!folder) seen = shelf.slice(key.length + 1) || undefined;
         post({ kind: 'live', data: table.data });
         post({ kind: 'busy', ids: table.ids });
         drawn = true;
@@ -209,7 +213,8 @@ module.exports = Plugin.define({
             kept.set(shelf, { data: value.data, ids: value.ids });
             for (const old of [...kept.keys()].slice(0, Math.max(0, kept.size - 4))) kept.delete(old);
             if (reveal) { post({ kind: 'reveal', id: reveal }); reveal = undefined; }
-            error.textContent = '';
+            // The few seconds the panel's server takes to be replaced are not worth a line.
+            status(value.failing && Date.now() - value.failing.since > 5000 && { message: value.failing.text });
           } while (dirty);
         } catch (e) { status(e); }
         finally { drawing = false; }

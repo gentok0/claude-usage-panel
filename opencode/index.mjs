@@ -127,7 +127,8 @@ export default {
           const record = JSON.parse(await fs.readFile(path.join(keptDir, name), 'utf8'));
           if (listed.has(record.info.id)) {
             saved.push(record.info.id);
-            titles[record.info.id] = record.info.title;
+            // A thread saved before it got a name has none, and OpenCode fails the whole answer over one undefined field.
+            titles[record.info.id] = record.info.title ?? '';
           } else threads.push(record);
         }
         return { threads, saved, titles };

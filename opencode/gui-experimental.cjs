@@ -419,7 +419,7 @@ var require_sources = __commonJS((exports2, module2) => {
     const rpc = () => connect().rpc(contract);
     const cache = new Map;
     const normalize = (d) => caseSensitive ? pathKey(d) : pathKey(d).toLowerCase();
-    let baseline, archive, gone = { key: undefined, threads: [] }, renamedAt = 0;
+    let baseline, archive, gone = { key: undefined, threads: [] }, renamedAt = 0, failing;
     const sent = new Set;
     let backlog = Promise.resolve();
     async function start() {
@@ -478,15 +478,17 @@ var require_sources = __commonJS((exports2, module2) => {
         if (!found.has(id))
           cache.delete(id);
       const key = JSON.stringify([[...listed].sort(), prices, baseline.cutoff, renamedAt]);
-      const kept = gone.key !== key && await Promise.resolve().then(() => rpc().kept({ except: [...listed] })).catch(() => {
-        return;
+      const since = failing?.since ?? Date.now();
+      failing = undefined;
+      const kept = gone.key !== key && await Promise.resolve().then(() => rpc().kept({ except: [...listed] })).catch((e) => {
+        failing = { since, text: `удалённые треды не прочитаны: ${e?.message ?? e}` };
       });
       if (kept) {
         gone = { key, threads: (kept.threads ?? []).map((record) => {
           const value = projectSession(record.info, record.messages, record.receipts, { cutoff: baseline.cutoff, rates: baseline.rates, models, details: record.details ?? {} });
           const legacyProject = projectFor.get(normalize(record.info.location.directory));
           if (value)
-            value.thread.title = `${record.info.title} · удалён`;
+            value.thread.title = `${record.info.title || value.thread.turns[0].text} · удалён`;
           if (value && legacyProject)
             Object.assign(value.thread, { project: legacyProject.key, projectLabel: legacyProject.label });
           return value;
@@ -494,7 +496,7 @@ var require_sources = __commonJS((exports2, module2) => {
         const saved = Array.isArray(kept.saved) && new Set(kept.saved);
         const titles = kept.titles ?? {};
         for (const [id, info] of saved ? found : [])
-          if ((!saved.has(id) || Object.hasOwn(titles, id) && titles[id] !== info.title) && !sent.has(id)) {
+          if ((!saved.has(id) || Object.hasOwn(titles, id) && titles[id] !== (info.title ?? "")) && !sent.has(id)) {
             sent.add(id);
             backlog = backlog.then(async () => {
               const { messages } = await connect().experimental.session.export({ sessionID: id });
@@ -529,7 +531,8 @@ var require_sources = __commonJS((exports2, module2) => {
           current: current?.key ?? (directory ? pathKey(directory) : ""),
           currentLabel: current?.label ?? (directory ? projectName(directory) : "")
         },
-        ids: Object.keys(active)
+        ids: Object.keys(active),
+        ...failing ? { failing } : {}
       };
     }
     return {
@@ -1463,7 +1466,7 @@ module.exports = Plugin.define({
       };
       const status = (e) => {
         if (!disposed)
-          error.textContent = `Расход: ${e.message}`;
+          error.textContent = e ? `⚠ ${e.message}` : "";
       };
       const selected = () => {
         const server = ctx.sessions.current()?.server ?? ctx.servers?.list().map((id) => ctx.servers.get(id)).find((item) => item?.builtin);
@@ -1496,6 +1499,7 @@ module.exports = Plugin.define({
         container.style.cssText = `background:${colors["panel-background"]}`;
         grip.style.cssText = `height:6px;cursor:ns-resize;touch-action:none;border-top:1px solid ${colors["dropdown-border"]}`;
         button.style.cssText = `display:block;padding:8px 10px 2px;border:0;background:none;cursor:pointer;color:${colors.foreground};font:700 13px ${font}`;
+        error.style.cssText = `padding:0 10px;color:${colors["charts-red"]};font:700 13px ${font}`;
         const style = frame.contentDocument?.documentElement?.style;
         if (!style)
           return;
@@ -1509,12 +1513,15 @@ module.exports = Plugin.define({
       const showKept = () => {
         if (drawn || !ready || disposed || !opened())
           return;
-        const { key } = selected();
-        const table = kept.get(`${key}
-${place() ?? ""}`) ?? [...kept].findLast(([shelf]) => shelf.startsWith(`${key}
-`))?.[1];
-        if (!table)
+        const { key } = selected(), folder = place(), own = `${key}
+${folder ?? ""}`;
+        const shelf = kept.has(own) ? own : [...kept.keys()].findLast((name) => name.startsWith(`${key}
+`));
+        if (shelf === undefined)
           return;
+        const table = kept.get(shelf);
+        if (!folder)
+          seen = shelf.slice(key.length + 1) || undefined;
         post({ kind: "live", data: table.data });
         post({ kind: "busy", ids: table.ids });
         drawn = true;
@@ -1567,7 +1574,7 @@ ${directory ?? ""}`;
               post({ kind: "reveal", id: reveal });
               reveal = undefined;
             }
-            error.textContent = "";
+            status(value.failing && Date.now() - value.failing.since > 5000 && { message: value.failing.text });
           } while (dirty);
         } catch (e) {
           status(e);
