@@ -68,8 +68,9 @@ function sources(client, caseSensitive = true) {
     } while (cursor);
     for (const id of cache.keys()) if (!found.has(id)) cache.delete(id);
     const key = JSON.stringify([[...listed].sort(), prices, baseline.cutoff, renamedAt]);
-    if (gone.key !== key) {
-      const kept = await Promise.resolve().then(() => rpc().kept({ except: [...listed] })).catch(() => ({ threads: [] }));
+    // A server that does not answer — the next version is taking its place — leaves the rows as they were and is asked again.
+    const kept = gone.key !== key && await Promise.resolve().then(() => rpc().kept({ except: [...listed] })).catch(() => undefined);
+    if (kept) {
       gone = { key, threads: (kept.threads ?? []).map(record => {
         const value = projectSession(record.info, record.messages, record.receipts,
           { cutoff: baseline.cutoff, rates: baseline.rates, models, details: record.details ?? {} });

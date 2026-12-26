@@ -478,8 +478,10 @@ var require_sources = __commonJS((exports2, module2) => {
         if (!found.has(id))
           cache.delete(id);
       const key = JSON.stringify([[...listed].sort(), prices, baseline.cutoff, renamedAt]);
-      if (gone.key !== key) {
-        const kept = await Promise.resolve().then(() => rpc().kept({ except: [...listed] })).catch(() => ({ threads: [] }));
+      const kept = gone.key !== key && await Promise.resolve().then(() => rpc().kept({ except: [...listed] })).catch(() => {
+        return;
+      });
+      if (kept) {
         gone = { key, threads: (kept.threads ?? []).map((record) => {
           const value = projectSession(record.info, record.messages, record.receipts, { cutoff: baseline.cutoff, rates: baseline.rates, models, details: record.details ?? {} });
           const legacyProject = projectFor.get(normalize(record.info.location.directory));
