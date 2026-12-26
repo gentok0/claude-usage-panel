@@ -1,3 +1,5 @@
+const { missCheck } = require('../scripts/miss.cjs');
+
 // Project native OpenCode receipts onto the existing table's contract. The old
 // table expects output INCLUDING thinking. OpenCode reports the two separately.
 const iso = n => new Date(n).toISOString();
@@ -20,9 +22,15 @@ const sol = [
   { input: 2, output: 10, cache: { read: 0.1, write: 2.5 } },
   { tier: { type: 'context', size: 272000 }, input: 4, output: 15, cache: { read: 0.2, write: 5 } },
 ];
-const apiRates = { 'openai/gpt-6.2-astra': astra, 'openai/gpt-6.3-astra': astra, 'openai/gpt-6.2-sol': sol };
-// How long a provider keeps the prompt cached when its receipt does not say: the user's figure for every calculation.
-const cacheLife = { openai: 30 * 60e3, 'claude-agent': 60 * 60e3, anthropic: 60 * 60e3 };
+// What the panel knows about a provider, in one place; the judge's own table of providers reads the first two from here.
+// `plan` — the subscription the line of percentages names, null for a provider paid by key; `cacheLife` — how long the provider keeps a prompt cached when its receipt does not say: the user's figure for every calculation;
+// `rates` — the rates of models whose catalog has none; `journal` — each answer has its line in Claude Code's log.
+const providers = {
+  'claude-agent': { plan: 'Claude', cacheLife: 60 * 60e3, journal: true },
+  openai: { plan: 'ChatGPT', cacheLife: 30 * 60e3, rates: { 'gpt-6.2-astra': astra, 'gpt-6.3-astra': astra, 'gpt-6.2-sol': sol } },
+  anthropic: { plan: null, cacheLife: 60 * 60e3 },
+};
+const ratesOf = ref => providers[ref?.providerID]?.rates?.[ref.id];
 // The table's denominator, as in Claude Code: about 967K of a million-token window, the window itself for a smaller one.
 const compactAt = limit => (limit >= 1000000 ? 967000 : limit);
 // A model under a name without a version — Claude Agent's "opus" — is named as its request in Claude Code's log says,
@@ -30,6 +38,16 @@ const compactAt = limit => (limit >= 1000000 ? 967000 : limit);
 const claudeName = id => id?.replace(/^claude-/, '').replace(/-(\d+)-(\d+)$/, ' $1.$2').replace(/-(\d+)$/, ' $1');
 const labelOf = (receipt, model) => receipt.name ?? claudeName(receipt.claude?.model)
   ?? (/\d/.test(receipt.model.id) ? receipt.model.id : model?.name?.toLowerCase().replace(/^claude /, '') ?? receipt.model.id);
+
+// Why a request missed the cache, as far as OpenCode's own records tell: the table's words for it are the VS Code collector's.
+function missCause(before, receipt, input) {
+  const life = providers[receipt.model.providerID]?.cacheLife, server = receipt.claude?.reason;
+  if (server === 'model_changed' || before && modelKey(before.model) !== modelKey(receipt.model)) return 'model';
+  if (['system_changed', 'tools_changed'].includes(server)) return 'setup';
+  if (life && before && receipt.started - before.at > life) return life >= 3600e3 ? 'pause-1h' : 'pause-30m';
+  if (['messages_changed', 'previous_message_not_found'].includes(server) || before && input < before.table) return 'history';
+  return 'unknown';
+}
 
 function price(receipt, model, overrides) {
   const calls = receipt.claude?.calls;
@@ -47,7 +65,7 @@ function price(receipt, model, overrides) {
   const input = u.input + u.cache.read + u.cache.write;
   const key = modelKey(receipt.model);
   const standard = !receipt.serviceTier || ['default', 'standard'].includes(receipt.serviceTier);
-  const equivalent = apiRates[key] && !u.cache.write && standard ? apiRates[key] : [];
+  const equivalent = !u.cache.write && standard ? ratesOf(receipt.model) ?? [] : [];
   const catalog = receipt.rates?.length ? receipt.rates : model?.cost;
   const published = standard && catalog?.some(r => r.input > 0 || r.output > 0 || r.cache?.read > 0 || r.cache?.write > 0);
   const configured = overrides[key] ?? (published ? catalog : equivalent);
@@ -81,7 +99,9 @@ function price(receipt, model, overrides) {
   }
   // A miss is priced by its own request's rates: two models of one turn have different ones.
   const read = detailed ? details.rates.read : tier?.cache.read;
-  if (details?.miss && Number.isFinite(read)) t.usdMiss = t.usdCacheWrite1h + t.usdCacheWrite5m - details.miss * read / 1e6;
+  const miss = details ? details.miss : receipt.miss;
+  // What was not read was written, or taken as plain input where the provider tells of no writes.
+  if (miss && Number.isFinite(read)) t.usdMiss = (t.usdCacheWrite1h + t.usdCacheWrite5m + t.usdCacheWriteUnknown || t.usdInput) - miss * read / 1e6;
   t.usd += details?.searchUSD ?? 0;
   // A positive source amount wins for the total. Never invent its breakdown.
   const different = Number.isFinite(receipt.cost) && receipt.cost > 0 && Math.abs(receipt.cost - t.usd) > 1e-8;
@@ -91,8 +111,8 @@ function price(receipt, model, overrides) {
     totalUnknown: !known && !(receipt.cost > 0), articlesUnknown: !known || different };
 }
 
-function projectSession(info, messages, extra, { cutoff = 0, rates = {}, models = new Map(), window, measuredMessage, details = {} } = {}) {
-  const turns = [], owners = new Map(), seen = new Set(), unpriced = {}, cacheWindows = new Map(), reviews = new Map();
+function projectSession(info, messages, extra, { cutoff = 0, rates = {}, models = new Map(), details = {} } = {}) {
+  const turns = [], owners = new Map(), seen = new Set(), unpriced = {}, cacheWindows = new Map(), reviews = new Map(), caches = new Map();
   let turn, idle = true;
   const filesOf = m => (m.files ?? []).map((f, index) => ({
     path: `opencode-attachment:${encodeURIComponent(info.id)}:${encodeURIComponent(m.id)}:${index}`, label: f.name ?? f.mime, media: f.mime,
@@ -113,6 +133,13 @@ function projectSession(info, messages, extra, { cutoff = 0, rates = {}, models 
     if (u.input + u.output + u.reasoning + u.cache.read + u.cache.write === 0) return;
     const name = modelKey(receipt.model);
     const model = models.get(name);
+    // A miss is counted against the provider's previous request of the same session. Claude Code's log counts it request by request;
+    // without the log OpenCode's counters do, and a sign-in that reports no cache writes wrote what it did not read.
+    const cache = `${receipt.sessionID}:${receipt.model.providerID}`, before = caches.get(cache), table = u.input + u.cache.read + u.cache.write;
+    if (!receipt.claude) receipt.miss = missCheck(before?.table, { cache_read_input_tokens: u.cache.read, cache_creation_input_tokens: u.cache.write || u.input });
+    // After a compaction the next request carries a new, short history: nothing of the old one could be read.
+    if (receipt.compaction) caches.delete(cache);
+    else caches.set(cache, { table, at: receipt.at, model: receipt.model });
     const priced = price(receipt, model, rates);
     let actor = owner;
     if (receipt.role === 'reviewer') {
@@ -142,7 +169,7 @@ function projectSession(info, messages, extra, { cutoff = 0, rates = {}, models 
           const ttl = d?.one === u.cache.write ? 3600000 : d?.five === u.cache.write ? 300000 : null;
           cacheWindows.set(key, ttl);
         }
-        actor.cacheTtlMs = cacheWindows.get(key) ?? cacheLife[receipt.model.providerID] ?? null;
+        actor.cacheTtlMs = cacheWindows.get(key) ?? providers[receipt.model.providerID]?.cacheLife ?? null;
         if (actor.cacheTtlMs && d?.rates && !rates[name]) {
           actor.entryLive = priced.input * d.rates.read / 1e6;
           actor.entryCold = priced.input * (actor.cacheTtlMs === 3600000 ? d.rates.w1h : d.rates.w5m) / 1e6;
@@ -153,14 +180,17 @@ function projectSession(info, messages, extra, { cutoff = 0, rates = {}, models 
         } else { delete actor.entryLive; delete actor.entryCold; }
       }
     }
-    for (const d of receipt.claude?.calls ?? [receipt.claude]) if (d?.miss) for (const dest of new Set([owner, actor])) {
-      dest.missTokens = (dest.missTokens ?? 0) + d.miss;
-      if (d.reason) (dest.missReasons ??= []).push({ type: d.reason, cache_missed_input_tokens: d.miss });
+    const missed = (receipt.claude?.calls ?? [receipt.claude ?? receipt]).reduce((n, d) => n + (d.miss || 0), 0);
+    if (missed) for (const dest of new Set([owner, actor])) {
+      dest.missTokens = (dest.missTokens ?? 0) + missed;
+      const slot = (dest.missCauses ??= {})[missCause(before, receipt, table)] ??= { count: 0, tokens: 0, usd: 0 };
+      slot.count++; slot.tokens += missed; slot.usd += priced.t.usdMiss;
     }
     if (priced.totalUnknown) unpriced[name] = (unpriced[name] ?? 0) + 1;
   }
   for (const m of messages) {
-    if (m.metadata?.judgeSeed) continue;
+    // A line the judge left where a message went on to a new thread opens no turn: the message and its cost are there.
+    if (m.metadata?.judgeSeed || m.metadata?.judgeMovedTo) continue;
     if (m.type === 'idle') { idle = true; continue; }
     if (m.type === 'user' || (m.type === 'synthetic' && m.metadata?.judgeAutomatic)) {
       if (idle || !turn) turn = open(m);
@@ -172,8 +202,7 @@ function projectSession(info, messages, extra, { cutoff = 0, rates = {}, models 
     if (!['assistant', 'compaction'].includes(m.type) || !m.tokens || !m.model) continue;
     const at = m.time.completed ?? m.time.created;
     if (!turn && at >= cutoff) turn = open({ id: m.id, text: 'Служебный запрос OpenCode', time: m.time });
-    const currentWindow = m.id === measuredMessage && modelKey(window?.model) === modelKey(m.model) ? window : null;
-    apply(turn, { id: m.id, sessionID: info.id, model: m.model, at, tokens: m.tokens, cost: m.cost, inputLimit: currentWindow?.limit,
+    apply(turn, { id: m.id, sessionID: info.id, model: m.model, at, started: m.time.created, compaction: m.type === 'compaction', tokens: m.tokens, cost: m.cost,
       serviceTier: m.native?.serviceTier ?? m.native?.openai?.serviceTier, claude: details[m.id], tools: (m.content ?? []).filter(p => p.type === 'tool').map(p => p.name) });
   }
   for (const receipt of [...extra].sort((a, b) => a.at - b.at)) apply(owners.get(receipt.publicTurn), receipt);
@@ -205,14 +234,14 @@ function entryOf(thread, now) {
 
 // What the table needs from a message of a deleted thread: its place in the turns, its text, its counters and the names of its tools.
 const slim = m => ({ type: m.type, id: m.id, time: m.time, text: m.text, description: m.description,
-  metadata: { judgeSeed: m.metadata?.judgeSeed, judgeAutomatic: m.metadata?.judgeAutomatic },
+  metadata: { judgeSeed: m.metadata?.judgeSeed, judgeAutomatic: m.metadata?.judgeAutomatic, judgeMovedTo: m.metadata?.judgeMovedTo },
   ...(m.files?.length ? { files: m.files.map(f => ({ name: f.name, mime: f.mime })) } : {}),
   ...(['assistant', 'compaction'].includes(m.type) ? { model: m.model, tokens: m.tokens, cost: m.cost,
     native: { serviceTier: m.native?.serviceTier ?? m.native?.openai?.serviceTier },
     content: (m.content ?? []).filter(p => p.type === 'tool').map(p => ({ type: 'tool', name: p.name })) } : {}) });
-// Claude's answers and the messages of the Claude Code journal that detail their counters.
-const claudeRequests = messages => messages.filter(m => m.model?.providerID === 'claude-agent' && m.tokens).map(m => ({ id: m.id, tokens: m.tokens,
+// The answers a Claude Code log has a line for, and the lines that detail their counters.
+const claudeRequests = messages => messages.filter(m => providers[m.model?.providerID]?.journal && m.tokens).map(m => ({ id: m.id, tokens: m.tokens,
   refs: (m.content ?? []).map(p => p.native).filter(v => v?.messageID && v?.sessionID).map(({ messageID, sessionID }) => ({ messageID, sessionID })) }))
   .filter(r => r.refs.length);
 
-module.exports = { projectSession, entryOf, modelKey, pathKey, projectName, slim, claudeRequests };
+module.exports = { projectSession, entryOf, modelKey, pathKey, projectName, slim, claudeRequests, providers };

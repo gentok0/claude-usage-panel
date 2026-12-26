@@ -44,8 +44,27 @@ var require_contract = __commonJS((exports2, module2) => {
   };
 });
 
+// ../scripts/miss.cjs
+var require_miss = __commonJS((exports2, module2) => {
+  var MISS_SHARE = 0.05;
+  var MISS_MIN_TOKENS = 2000;
+  function missCheck(prevTable, usage) {
+    const couldRead = prevTable;
+    if (!couldRead)
+      return 0;
+    const written = usage.cache_creation_input_tokens ?? 0;
+    const again = Math.min(couldRead - (usage.cache_read_input_tokens ?? 0), written);
+    return again < MISS_MIN_TOKENS || again < couldRead * MISS_SHARE ? 0 : written;
+  }
+  function tableSize(usage) {
+    return (usage.input_tokens ?? 0) + (usage.cache_read_input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0);
+  }
+  module2.exports = { missCheck, tableSize };
+});
+
 // data.cjs
 var require_data = __commonJS((exports2, module2) => {
+  var { missCheck } = require_miss();
   var iso = (n) => new Date(n).toISOString();
   var modelKey = (ref) => ref && `${ref.providerID}/${ref.id}`;
   var projectName = (dir) => dir.replace(/[\\/]+$/, "").split(/[\\/]/).at(-1) || dir;
@@ -82,11 +101,27 @@ var require_data = __commonJS((exports2, module2) => {
     { input: 2, output: 10, cache: { read: 0.1, write: 2.5 } },
     { tier: { type: "context", size: 272000 }, input: 4, output: 15, cache: { read: 0.2, write: 5 } }
   ];
-  var apiRates = { "openai/gpt-6.2-astra": astra, "openai/gpt-6.3-astra": astra, "openai/gpt-6.2-sol": sol };
-  var cacheLife = { openai: 30 * 60000, "claude-agent": 60 * 60000, anthropic: 60 * 60000 };
+  var providers = {
+    "claude-agent": { plan: "Claude", cacheLife: 60 * 60000, journal: true },
+    openai: { plan: "ChatGPT", cacheLife: 30 * 60000, rates: { "gpt-6.2-astra": astra, "gpt-6.3-astra": astra, "gpt-6.2-sol": sol } },
+    anthropic: { plan: null, cacheLife: 60 * 60000 }
+  };
+  var ratesOf = (ref) => providers[ref?.providerID]?.rates?.[ref.id];
   var compactAt = (limit) => limit >= 1e6 ? 967000 : limit;
   var claudeName = (id) => id?.replace(/^claude-/, "").replace(/-(\d+)-(\d+)$/, " $1.$2").replace(/-(\d+)$/, " $1");
   var labelOf = (receipt, model) => receipt.name ?? claudeName(receipt.claude?.model) ?? (/\d/.test(receipt.model.id) ? receipt.model.id : model?.name?.toLowerCase().replace(/^claude /, "") ?? receipt.model.id);
+  function missCause(before, receipt, input) {
+    const life = providers[receipt.model.providerID]?.cacheLife, server = receipt.claude?.reason;
+    if (server === "model_changed" || before && modelKey(before.model) !== modelKey(receipt.model))
+      return "model";
+    if (["system_changed", "tools_changed"].includes(server))
+      return "setup";
+    if (life && before && receipt.started - before.at > life)
+      return life >= 3600000 ? "pause-1h" : "pause-30m";
+    if (["messages_changed", "previous_message_not_found"].includes(server) || before && input < before.table)
+      return "history";
+    return "unknown";
+  }
   function price(receipt, model, overrides) {
     const calls = receipt.claude?.calls;
     if (calls) {
@@ -108,7 +143,7 @@ var require_data = __commonJS((exports2, module2) => {
     const input = u.input + u.cache.read + u.cache.write;
     const key = modelKey(receipt.model);
     const standard = !receipt.serviceTier || ["default", "standard"].includes(receipt.serviceTier);
-    const equivalent = apiRates[key] && !u.cache.write && standard ? apiRates[key] : [];
+    const equivalent = !u.cache.write && standard ? ratesOf(receipt.model) ?? [] : [];
     const catalog = receipt.rates?.length ? receipt.rates : model?.cost;
     const published = standard && catalog?.some((r) => r.input > 0 || r.output > 0 || r.cache?.read > 0 || r.cache?.write > 0);
     const configured = overrides[key] ?? (published ? catalog : equivalent);
@@ -150,8 +185,9 @@ var require_data = __commonJS((exports2, module2) => {
       t.usd = t.usdInput + t.usdCacheRead + t.usdCacheWrite1h + t.usdCacheWrite5m + t.usdCacheWriteUnknown + t.usdOutput;
     }
     const read = detailed ? details.rates.read : tier?.cache.read;
-    if (details?.miss && Number.isFinite(read))
-      t.usdMiss = t.usdCacheWrite1h + t.usdCacheWrite5m - details.miss * read / 1e6;
+    const miss = details ? details.miss : receipt.miss;
+    if (miss && Number.isFinite(read))
+      t.usdMiss = (t.usdCacheWrite1h + t.usdCacheWrite5m + t.usdCacheWriteUnknown || t.usdInput) - miss * read / 1e6;
     t.usd += details?.searchUSD ?? 0;
     const different = Number.isFinite(receipt.cost) && receipt.cost > 0 && Math.abs(receipt.cost - t.usd) > 0.00000001;
     if (different)
@@ -166,8 +202,8 @@ var require_data = __commonJS((exports2, module2) => {
       articlesUnknown: !known || different
     };
   }
-  function projectSession(info, messages, extra, { cutoff = 0, rates = {}, models = new Map, window: window2, measuredMessage, details = {} } = {}) {
-    const turns = [], owners = new Map, seen = new Set, unpriced = {}, cacheWindows = new Map, reviews = new Map;
+  function projectSession(info, messages, extra, { cutoff = 0, rates = {}, models = new Map, details = {} } = {}) {
+    const turns = [], owners = new Map, seen = new Set, unpriced = {}, cacheWindows = new Map, reviews = new Map, caches = new Map;
     let turn, idle = true;
     const filesOf = (m) => (m.files ?? []).map((f, index) => ({
       path: `opencode-attachment:${encodeURIComponent(info.id)}:${encodeURIComponent(m.id)}:${index}`,
@@ -204,6 +240,13 @@ var require_data = __commonJS((exports2, module2) => {
         return;
       const name = modelKey(receipt.model);
       const model = models.get(name);
+      const cache = `${receipt.sessionID}:${receipt.model.providerID}`, before = caches.get(cache), table = u.input + u.cache.read + u.cache.write;
+      if (!receipt.claude)
+        receipt.miss = missCheck(before?.table, { cache_read_input_tokens: u.cache.read, cache_creation_input_tokens: u.cache.write || u.input });
+      if (receipt.compaction)
+        caches.delete(cache);
+      else
+        caches.set(cache, { table, at: receipt.at, model: receipt.model });
       const priced = price(receipt, model, rates);
       let actor = owner;
       if (receipt.role === "reviewer") {
@@ -243,7 +286,7 @@ var require_data = __commonJS((exports2, module2) => {
             const ttl = d?.one === u.cache.write ? 3600000 : d?.five === u.cache.write ? 300000 : null;
             cacheWindows.set(key2, ttl);
           }
-          actor.cacheTtlMs = cacheWindows.get(key2) ?? cacheLife[receipt.model.providerID] ?? null;
+          actor.cacheTtlMs = cacheWindows.get(key2) ?? providers[receipt.model.providerID]?.cacheLife ?? null;
           if (actor.cacheTtlMs && d?.rates && !rates[name]) {
             actor.entryLive = priced.input * d.rates.read / 1e6;
             actor.entryCold = priced.input * (actor.cacheTtlMs === 3600000 ? d.rates.w1h : d.rates.w5m) / 1e6;
@@ -256,18 +299,20 @@ var require_data = __commonJS((exports2, module2) => {
           }
         }
       }
-      for (const d of receipt.claude?.calls ?? [receipt.claude])
-        if (d?.miss)
-          for (const dest of new Set([owner, actor])) {
-            dest.missTokens = (dest.missTokens ?? 0) + d.miss;
-            if (d.reason)
-              (dest.missReasons ??= []).push({ type: d.reason, cache_missed_input_tokens: d.miss });
-          }
+      const missed = (receipt.claude?.calls ?? [receipt.claude ?? receipt]).reduce((n, d) => n + (d.miss || 0), 0);
+      if (missed)
+        for (const dest of new Set([owner, actor])) {
+          dest.missTokens = (dest.missTokens ?? 0) + missed;
+          const slot = (dest.missCauses ??= {})[missCause(before, receipt, table)] ??= { count: 0, tokens: 0, usd: 0 };
+          slot.count++;
+          slot.tokens += missed;
+          slot.usd += priced.t.usdMiss;
+        }
       if (priced.totalUnknown)
         unpriced[name] = (unpriced[name] ?? 0) + 1;
     }
     for (const m of messages) {
-      if (m.metadata?.judgeSeed)
+      if (m.metadata?.judgeSeed || m.metadata?.judgeMovedTo)
         continue;
       if (m.type === "idle") {
         idle = true;
@@ -287,15 +332,15 @@ var require_data = __commonJS((exports2, module2) => {
       const at = m.time.completed ?? m.time.created;
       if (!turn && at >= cutoff)
         turn = open({ id: m.id, text: "Служебный запрос OpenCode", time: m.time });
-      const currentWindow = m.id === measuredMessage && modelKey(window2?.model) === modelKey(m.model) ? window2 : null;
       apply(turn, {
         id: m.id,
         sessionID: info.id,
         model: m.model,
         at,
+        started: m.time.created,
+        compaction: m.type === "compaction",
         tokens: m.tokens,
         cost: m.cost,
-        inputLimit: currentWindow?.limit,
         serviceTier: m.native?.serviceTier ?? m.native?.openai?.serviceTier,
         claude: details[m.id],
         tools: (m.content ?? []).filter((p) => p.type === "tool").map((p) => p.name)
@@ -347,7 +392,7 @@ var require_data = __commonJS((exports2, module2) => {
     time: m.time,
     text: m.text,
     description: m.description,
-    metadata: { judgeSeed: m.metadata?.judgeSeed, judgeAutomatic: m.metadata?.judgeAutomatic },
+    metadata: { judgeSeed: m.metadata?.judgeSeed, judgeAutomatic: m.metadata?.judgeAutomatic, judgeMovedTo: m.metadata?.judgeMovedTo },
     ...m.files?.length ? { files: m.files.map((f) => ({ name: f.name, mime: f.mime })) } : {},
     ...["assistant", "compaction"].includes(m.type) ? {
       model: m.model,
@@ -357,18 +402,18 @@ var require_data = __commonJS((exports2, module2) => {
       content: (m.content ?? []).filter((p) => p.type === "tool").map((p) => ({ type: "tool", name: p.name }))
     } : {}
   });
-  var claudeRequests = (messages) => messages.filter((m) => m.model?.providerID === "claude-agent" && m.tokens).map((m) => ({
+  var claudeRequests = (messages) => messages.filter((m) => providers[m.model?.providerID]?.journal && m.tokens).map((m) => ({
     id: m.id,
     tokens: m.tokens,
     refs: (m.content ?? []).map((p) => p.native).filter((v) => v?.messageID && v?.sessionID).map(({ messageID, sessionID }) => ({ messageID, sessionID }))
   })).filter((r) => r.refs.length);
-  module2.exports = { projectSession, entryOf, modelKey, pathKey, projectName, slim, claudeRequests };
+  module2.exports = { projectSession, entryOf, modelKey, pathKey, projectName, slim, claudeRequests, providers };
 });
 
 // sources.cjs
 var require_sources = __commonJS((exports2, module2) => {
   var contract = require_contract();
-  var { entryOf, modelKey, pathKey, projectName, projectSession, slim, claudeRequests } = require_data();
+  var { entryOf, modelKey, pathKey, projectName, projectSession, slim, claudeRequests, providers } = require_data();
   function sources(client, caseSensitive = true) {
     const connect = typeof client === "function" ? client : () => client;
     const rpc = () => connect().rpc(contract);
@@ -399,25 +444,10 @@ var require_sources = __commonJS((exports2, module2) => {
         return known.value;
       const dir = info.location.directory;
       const input = { sessionID: info.id };
-      const [transcript, extra, metrics] = await Promise.all([
-        connect().experimental.session.export(input),
-        rpc().receipts({ ...input, directory: dir }),
-        Object.hasOwn(active, info.id) ? connect().experimental.session.contextUsage(input) : Promise.resolve({ steps: [] })
-      ]);
-      const requests = transcript.messages.filter((m) => m.model?.providerID === "claude-agent" && m.tokens && (m.time.completed ?? m.time.created) >= baseline.cutoff).map((m) => ({
-        id: m.id,
-        tokens: m.tokens,
-        refs: (m.content ?? []).map((p) => p.native).filter((v) => v?.messageID && v?.sessionID).map(({ messageID, sessionID }) => ({ messageID, sessionID }))
-      })).filter((r) => r.refs.length);
+      const [transcript, extra] = await Promise.all([connect().experimental.session.export(input), rpc().receipts({ ...input, directory: dir })]);
+      const requests = claudeRequests(transcript.messages.filter((m) => (m.time.completed ?? m.time.created) >= baseline.cutoff));
       const details = requests.length ? (await rpc().claude({ requests })).details : {};
-      const value = projectSession(info, transcript.messages, extra.items, {
-        cutoff: baseline.cutoff,
-        rates: baseline.rates,
-        models,
-        window: metrics.window,
-        measuredMessage: metrics.steps.at(-1)?.messageID,
-        details
-      });
+      const value = projectSession(info, transcript.messages, extra.items, { cutoff: baseline.cutoff, rates: baseline.rates, models, details });
       const legacyProject = projectsOf().get(normalize(dir));
       if (value && legacyProject) {
         value.thread.project = legacyProject.key;
@@ -482,7 +512,8 @@ var require_sources = __commonJS((exports2, module2) => {
           for (const [k, n] of Object.entries(value.unpriced))
             unpriced[k] = (unpriced[k] ?? 0) + n;
         }
-      const limits = (await Promise.resolve().then(() => rpc().limits({})).catch(() => ({}))).limits;
+      const told = (await Promise.resolve().then(() => rpc().limits({})).catch(() => ({}))).limits;
+      const limits = told && Object.fromEntries([...new Set([...Object.keys(providers), ...Object.keys(told)])].filter((id) => told[id]).map((id) => [id, { ...told[id], name: providers[id]?.plan ?? id }]));
       threads.sort((a, b) => a.lastAt < b.lastAt ? 1 : -1);
       const current = directory && projectFor.get(normalize(directory));
       return {
@@ -806,7 +837,7 @@ var require_renderer = __commonJS((exports2) => {
           return `<span class="win">${name} <span class="muted">сброшено в ${clock(reset)}</span></span>`;
         return `<span class="win">${name}<span class="bar"><i style="width:${Math.max(pct, 1.5)}%"></i></span>${pct}% <span class="muted">сброс через ${left(reset - Date.now())}</span></span>`;
       };
-      document2.getElementById("limits").innerHTML = [["claude-agent", "Claude"], ["openai", "ChatGPT"]].filter(([key]) => limits && limits[key] && Number.isFinite(limits[key].at)).map(([key, title]) => `<span><b>${title}</b>${windowOf("5 ч", limits[key].window)}${windowOf("неделя", limits[key].week)}<span class="muted">· обновлено ${clock(limits[key].at, true)}</span></span>`).join("");
+      document2.getElementById("limits").innerHTML = Object.entries(limits || {}).filter(([, l]) => l && Number.isFinite(l.at)).map(([, l]) => `<span><b>${esc(l.name)}</b>${windowOf("5 ч", l.window)}${windowOf("неделя", l.week)}<span class="muted">· обновлено ${clock(l.at, true)}</span></span>`).join("");
     }
     setInterval(() => {
       if (state)
@@ -869,6 +900,7 @@ var require_renderer = __commonJS((exports2) => {
       media: "клиент вырезал старые картинки",
       history: "клиент изменил старую переписку",
       "pause-5m": "пауза дольше 5 минут — кэш истёк",
+      "pause-30m": "пауза дольше 30 минут — кэш истёк",
       "pause-1h": "пауза дольше часа — кэш истёк",
       model: "сменилась модель",
       setup: "изменился системный промпт или инструменты",
@@ -897,12 +929,13 @@ var require_renderer = __commonJS((exports2) => {
     }
     function articleCells(s, tip = "") {
       const max = Math.max(...ARTICLES.map(([, , m]) => s[m]));
+      const missIn = s.write > 0 ? "write" : "input";
       return ARTICLES.map(([, k, m]) => {
         if (k === "input" && !showInput)
           return "";
         if (s[k] === 0 || k === "input" && s[k] <= INPUT_MIN)
           return DASH;
-        const missNote = k === "write" && s.missUsd > 0 ? ` <span class="miss"${tip ? ` title="${esc(tip)}"` : ""}>пром ${usd(s.missUsd)}</span>` : "";
+        const missNote = k === missIn && s.missUsd > 0 ? ` <span class="miss"${tip ? ` title="${esc(tip)}"` : ""}>пром ${usd(s.missUsd)}</span>` : "";
         return `<span class="num ${s[m] === max && !s.unknownArticles ? "top" : ""}"><b>${tok(s[k])}/${s.unknownArticles ? "н/д" : usd(s[m])}</b>${missNote}</span>`;
       }).join("");
     }
@@ -1383,7 +1416,7 @@ module.exports = Plugin.define({
       container.append(grip, button, error, preview, frame);
       let disposed = false, drawing = false, dirty = false, ready = false, drawn = false;
       let data, currentKey, currentClient, unsubscribe, timer, objectURL;
-      const kept = window.__claudeUsagePanelKept ??= new Map;
+      const { tables: kept } = ctx.storage.memory("tables", { initial: { tables: new Map } })[0];
       function closePreview() {
         preview.replaceChildren();
         preview.hidden = true;
@@ -1447,7 +1480,13 @@ module.exports = Plugin.define({
         if (folder !== draft())
           setDraft(() => folder);
       }, 1000);
-      const place = () => ctx.sessions.current()?.directory ?? draft();
+      let seen;
+      const place = () => {
+        const folder = ctx.sessions.current()?.directory ?? draft() ?? seen;
+        if (folder)
+          seen = folder;
+        return folder;
+      };
       const font = FONTS[ctx.desktop?.os] ?? FONTS.macos;
       const theme = () => {
         const dark = ctx.appearance.mode() === "dark";
@@ -1465,9 +1504,23 @@ module.exports = Plugin.define({
         frame.contentDocument.body?.classList.toggle("vscode-dark", dark);
         frame.contentDocument.body?.classList.add("fill-width");
       };
+      const showKept = () => {
+        if (drawn || !ready || disposed || !opened())
+          return;
+        const { key } = selected();
+        const table = kept.get(`${key}
+${place() ?? ""}`) ?? [...kept].findLast(([shelf]) => shelf.startsWith(`${key}
+`))?.[1];
+        if (!table)
+          return;
+        post({ kind: "live", data: table.data });
+        post({ kind: "busy", ids: table.ids });
+        drawn = true;
+      };
       const refresh = async () => {
         if (!ready || disposed || !opened())
           return;
+        showKept();
         if (drawing) {
           dirty = true;
           return;
@@ -1494,11 +1547,6 @@ module.exports = Plugin.define({
             const directory = place();
             const shelf = `${currentKey}
 ${directory ?? ""}`;
-            if (!drawn && kept.has(shelf)) {
-              post({ kind: "live", data: kept.get(shelf).data });
-              post({ kind: "busy", ids: kept.get(shelf).ids });
-              drawn = true;
-            }
             const value = await data.snapshot(directory);
             if (disposed || !opened())
               return;

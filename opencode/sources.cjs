@@ -1,5 +1,5 @@
 const contract = require('./contract.cjs');
-const { entryOf, modelKey, pathKey, projectName, projectSession, slim, claudeRequests } = require('./data.cjs');
+const { entryOf, modelKey, pathKey, projectName, projectSession, slim, claudeRequests, providers } = require('./data.cjs');
 
 // Keep only projections in memory, not copies of transcripts. Always follow
 // the server's cursor; the first page and the current project are not all history.
@@ -36,20 +36,11 @@ function sources(client, caseSensitive = true) {
     const dir = info.location.directory;
     // Reading the history must not open old project locations or start their MCPs.
     const input = { sessionID: info.id };
-    const [transcript, extra, metrics] = await Promise.all([
-      connect().experimental.session.export(input),
-      rpc().receipts({ ...input, directory: dir }),
-      Object.hasOwn(active, info.id) ? connect().experimental.session.contextUsage(input) : Promise.resolve({ steps: [] }),
-    ]);
-    const requests = transcript.messages.filter(m => m.model?.providerID === 'claude-agent' && m.tokens &&
-      (m.time.completed ?? m.time.created) >= baseline.cutoff).map(m => ({
-      id: m.id, tokens: m.tokens, refs: (m.content ?? []).map(p => p.native).filter(v => v?.messageID && v?.sessionID)
-        .map(({ messageID, sessionID }) => ({ messageID, sessionID })),
-    })).filter(r => r.refs.length);
+    const [transcript, extra] = await Promise.all([connect().experimental.session.export(input), rpc().receipts({ ...input, directory: dir })]);
+    const requests = claudeRequests(transcript.messages.filter(m => (m.time.completed ?? m.time.created) >= baseline.cutoff));
     const details = requests.length ? (await rpc().claude({ requests })).details : {};
     const value = projectSession(info, transcript.messages, extra.items,
-      { cutoff: baseline.cutoff, rates: baseline.rates, models, window: metrics.window,
-        measuredMessage: metrics.steps.at(-1)?.messageID, details });
+      { cutoff: baseline.cutoff, rates: baseline.rates, models, details });
     const legacyProject = projectsOf().get(normalize(dir));
     if (value && legacyProject) {
       value.thread.project = legacyProject.key;
@@ -104,7 +95,9 @@ function sources(client, caseSensitive = true) {
       threads.push(value.thread);
       for (const [k, n] of Object.entries(value.unpriced)) unpriced[k] = (unpriced[k] ?? 0) + n;
     }
-    const limits = (await Promise.resolve().then(() => rpc().limits({})).catch(() => ({}))).limits;
+    const told = (await Promise.resolve().then(() => rpc().limits({})).catch(() => ({}))).limits;
+    const limits = told && Object.fromEntries([...new Set([...Object.keys(providers), ...Object.keys(told)])].filter(id => told[id])
+      .map(id => [id, { ...told[id], name: providers[id]?.plan ?? id }]));
     // Freshest first, as the VS Code builder hands them over: the cache keeps a new thread at its end.
     threads.sort((a, b) => (a.lastAt < b.lastAt ? 1 : -1));
     const current = directory && projectFor.get(normalize(directory));

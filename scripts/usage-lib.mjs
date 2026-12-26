@@ -2,6 +2,7 @@
 // Prices: https://platform.claude.com/docs/en/about-claude/pricing (checked 2026-12-26).
 
 import fs from 'node:fs';
+import missRule from './miss.cjs';
 import path from 'node:path';
 import os from 'node:os';
 import { StringDecoder } from 'node:string_decoder';
@@ -195,22 +196,7 @@ export function priceRecord(usage, model, missTokens = 0) {
   return t;
 }
 
-// Claude Code counts a request as a cache miss when it re-processed more than 5%
-// and at least 2000 tokens of what it could have read from cache (docs: /docs/en/costs).
-const MISS_SHARE = 0.05;
-const MISS_MIN_TOKENS = 2000;
-
-export function missCheck(prevTable, usage) {
-  const couldRead = prevTable;
-  if (!couldRead) return 0;
-  const shortfall = couldRead - (usage.cache_read_input_tokens ?? 0);
-  if (shortfall < MISS_MIN_TOKENS || shortfall < couldRead * MISS_SHARE) return 0;
-  return usage.cache_creation_input_tokens ?? 0;
-}
-
-export function tableSize(usage) {
-  return (usage.input_tokens ?? 0) + (usage.cache_read_input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0);
-}
+export const { missCheck, tableSize } = missRule;
 
 // Цена промаха у хода из старого архива, где её ещё не посчитал сборщик: разница средних ставок записи и чтения хода.
 export function missUsdOf(totals, missTokens) {
@@ -231,6 +217,7 @@ export const MISS_CAUSES = {
   media: 'клиент вырезал старые картинки',
   history: 'клиент изменил старую переписку',
   'pause-5m': 'пауза дольше 5 минут — кэш истёк',
+  'pause-30m': 'пауза дольше 30 минут — кэш истёк',
   'pause-1h': 'пауза дольше часа — кэш истёк',
   model: 'сменилась модель',
   setup: 'изменился системный промпт или инструменты',

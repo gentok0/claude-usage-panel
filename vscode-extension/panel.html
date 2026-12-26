@@ -258,8 +258,8 @@ function renderAlert(unpriced) {
   }
 }
 
-// The percentages OpenCode's judge saw last: Claude's come with its answers, ChatGPT's with its report. A window whose reset
-// has passed has no figures yet; a plan without the five-hour window shows the week alone.
+// The percentages of the subscriptions OpenCode's judge saw last, each under the name the judge gave it. A window whose reset has
+// passed has no figures yet; a plan without the five-hour window shows the week alone.
 function renderLimits(limits) {
   const clock = (ms, withDate) => {
     const d = new Date(ms), time = d.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
@@ -277,9 +277,8 @@ function renderLimits(limits) {
     if (reset <= Date.now()) return `<span class="win">${name} <span class="muted">сброшено в ${clock(reset)}</span></span>`;
     return `<span class="win">${name}<span class="bar"><i style="width:${Math.max(pct, 1.5)}%"></i></span>${pct}% <span class="muted">сброс через ${left(reset - Date.now())}</span></span>`;
   };
-  document.getElementById('limits').innerHTML = [['claude-agent', 'Claude'], ['openai', 'ChatGPT']]
-    .filter(([key]) => limits && limits[key] && Number.isFinite(limits[key].at))
-    .map(([key, title]) => `<span><b>${title}</b>${windowOf('5 ч', limits[key].window)}${windowOf('неделя', limits[key].week)}<span class="muted">· обновлено ${clock(limits[key].at, true)}</span></span>`)
+  document.getElementById('limits').innerHTML = Object.entries(limits || {}).filter(([, l]) => l && Number.isFinite(l.at))
+    .map(([, l]) => `<span><b>${esc(l.name)}</b>${windowOf('5 ч', l.window)}${windowOf('неделя', l.week)}<span class="muted">· обновлено ${clock(l.at, true)}</span></span>`)
     .join('');
 }
 // The time left runs on between data updates.
@@ -342,6 +341,7 @@ const MISS_CAUSES = {
   media: 'клиент вырезал старые картинки',
   history: 'клиент изменил старую переписку',
   'pause-5m': 'пауза дольше 5 минут — кэш истёк',
+  'pause-30m': 'пауза дольше 30 минут — кэш истёк',
   'pause-1h': 'пауза дольше часа — кэш истёк',
   model: 'сменилась модель',
   setup: 'изменился системный промпт или инструменты',
@@ -372,11 +372,13 @@ function missTip(turn) {
 // One cell per article, always in the same column, so rows compare vertically.
 function articleCells(s, tip = '') {
   const max = Math.max(...ARTICLES.map(([, , m]) => s[m]));
+  // What a miss made the model take again is in the cache write, or in the fresh input where the counters know of no writes.
+  const missIn = s.write > 0 ? 'write' : 'input';
   return ARTICLES.map(([, k, m]) => {
     if (k === 'input' && !showInput) return '';
     // Fresh input below the threshold is noise; its appearance is the signal.
     if (s[k] === 0 || (k === 'input' && s[k] <= INPUT_MIN)) return DASH;
-    const missNote = k === 'write' && s.missUsd > 0 ? ` <span class="miss"${tip ? ` title="${esc(tip)}"` : ''}>пром ${usd(s.missUsd)}</span>` : '';
+    const missNote = k === missIn && s.missUsd > 0 ? ` <span class="miss"${tip ? ` title="${esc(tip)}"` : ''}>пром ${usd(s.missUsd)}</span>` : '';
     return `<span class="num ${s[m] === max && !s.unknownArticles ? 'top' : ''}"><b>${tok(s[k])}/${s.unknownArticles ? 'н/д' : usd(s[m])}</b>${missNote}</span>`;
   }).join('');
 }

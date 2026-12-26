@@ -85,9 +85,10 @@ module.exports = Plugin.define({
       container.append(grip, button, error, preview, frame);
       let disposed = false, drawing = false, dirty = false, ready = false, drawn = false;
       let data, currentKey, currentClient, unsubscribe, timer, objectURL;
-      // The last table of each server and folder outlives this part of the plugin, which OpenCode starts afresh on a new revision
-      // and when a thread of another project opens: a new frame shows it at once, until fresh data replaces it.
-      const kept = window.__claudeUsagePanelKept ??= new Map();
+      // The last tables outlive this part of the plugin, which OpenCode starts afresh on a new revision and after the service has
+      // unloaded and loaded its folders: a new frame shows one at once, until fresh data replaces it. The app keeps them for the
+      // plugin until the window reloads.
+      const { tables: kept } = ctx.storage.memory('tables', { initial: { tables: new Map() } })[0];
       function closePreview() {
         preview.replaceChildren();
         preview.hidden = true;
@@ -128,8 +129,8 @@ module.exports = Plugin.define({
         const server = ctx.sessions.current()?.server ?? ctx.servers?.list().map(id => ctx.servers.get(id)).find(item => item?.builtin);
         return { key: server?.id ?? 'own', client: () => server?.client ?? ctx.client };
       };
-      // A new thread's page has no session, and OpenCode names no folder for it: the folder is the path the page shows under the
-      // composer. A narrow window cuts that path with "…". OpenCode builds that row anew for each folder, so the whole path is
+      // A new thread's page has no session, and Desktop 2.5 names no folder for it: the folder is the path the page shows under the
+      // composer, and without that path the folder of the thread seen last. A narrow window cuts that path with "…". OpenCode builds that row anew for each folder, so the whole path is
       // copied once per row and cut.
       const [draft, setDraft] = createSignal();
       let copied = {};
@@ -142,7 +143,8 @@ module.exports = Plugin.define({
         }
         if (folder !== draft()) setDraft(() => folder);
       }, 1000);
-      const place = () => ctx.sessions.current()?.directory ?? draft();
+      let seen;
+      const place = () => { const folder = ctx.sessions.current()?.directory ?? draft() ?? seen; if (folder) seen = folder; return folder; };
       const font = FONTS[ctx.desktop?.os] ?? FONTS.macos;
       const theme = () => {
         const dark = ctx.appearance.mode() === 'dark';
@@ -160,8 +162,20 @@ module.exports = Plugin.define({
         frame.contentDocument.body?.classList.toggle('vscode-dark', dark);
         frame.contentDocument.body?.classList.add('fill-width');
       };
+      // A new frame first shows the table of this folder; while the app does not name the folder yet, or for a folder not opened
+      // before, the latest one of the same server.
+      const showKept = () => {
+        if (drawn || !ready || disposed || !opened()) return;
+        const { key } = selected();
+        const table = kept.get(`${key}\n${place() ?? ''}`) ?? [...kept].findLast(([shelf]) => shelf.startsWith(`${key}\n`))?.[1];
+        if (!table) return;
+        post({ kind: 'live', data: table.data });
+        post({ kind: 'busy', ids: table.ids });
+        drawn = true;
+      };
       const refresh = async () => {
         if (!ready || disposed || !opened()) return;
+        showKept();
         if (drawing) { dirty = true; return; }
         drawing = true;
         try {
@@ -185,11 +199,6 @@ module.exports = Plugin.define({
             const current = ctx.sessions.current();
             const directory = place();
             const shelf = `${currentKey}\n${directory ?? ''}`;
-            if (!drawn && kept.has(shelf)) {
-              post({ kind: 'live', data: kept.get(shelf).data });
-              post({ kind: 'busy', ids: kept.get(shelf).ids });
-              drawn = true;
-            }
             const value = await data.snapshot(directory);
             if (disposed || !opened()) return;
             if (pick.key !== selected().key || current?.key !== ctx.sessions.current()?.key || directory !== place()) { dirty = true; continue; }

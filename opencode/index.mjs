@@ -52,7 +52,7 @@ export default {
       for (const n of names.filter(n => /^[a-f0-9]{64}\.json$/.test(n))) {
         const row = JSON.parse(await fs.readFile(path.join(folder, n), 'utf8'));
         if (row.publicID === sessionID) for (const r of row.receipts ?? []) {
-          const claude = r.claude ?? (r.model?.providerID === 'claude-agent' ? estimatedDetails(r.name, r.tokens) : undefined);
+          const claude = r.claude ?? (projection.providers[r.model?.providerID]?.journal ? estimatedDetails(r.name, r.tokens) : undefined);
           items.push({ ...r, ...(claude ? { claude } : {}), publicTurn: row.turn });
         }
       }
