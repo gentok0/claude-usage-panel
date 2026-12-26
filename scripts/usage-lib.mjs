@@ -1,5 +1,5 @@
 // Shared token/price logic for the status line and the summary report.
-// Prices: https://platform.claude.com/docs/en/about-claude/pricing (checked 2026-12-22).
+// Prices: https://platform.claude.com/docs/en/about-claude/pricing (checked 2026-12-26).
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -8,7 +8,7 @@ import { StringDecoder } from 'node:string_decoder';
 
 const OPUS = { in: 5, w5m: 6.25, w1h: 10, read: 0.5, out: 25 };
 const OPUS_FAST = { in: 10, w5m: 12.5, w1h: 20, read: 1, out: 50 };
-// Opus 5.5 reads its cache at 0.05x input, not the usual 0.1x.
+// Opus 5.6 and 5.5 read their cache at 0.05x input, not the usual 0.1x.
 const OPUS_55 = { in: 4, w5m: 5, w1h: 8, read: 0.2, out: 20 };
 const OPUS_55_FAST = { in: 8, w5m: 10, w1h: 16, read: 0.4, out: 40 };
 const FABLE_52 = { in: 8, w5m: 10, w1h: 16, read: 0.2, out: 40 };
@@ -17,6 +17,7 @@ const FABLE_51 = { in: 10, w5m: 12.5, w1h: 20, read: 0.25, out: 50 };
 const FABLE_5 = { in: 10, w5m: 12.5, w1h: 20, read: 1, out: 50 };
 
 const DEFAULT_PRICES = {
+  'claude-opus-5-6': { ...OPUS_55, fast: OPUS_55_FAST },
   'claude-opus-5-5': { ...OPUS_55, fast: OPUS_55_FAST },
   'claude-opus-5': { ...OPUS, fast: OPUS_FAST },
   'claude-opus-4-8': { ...OPUS, fast: OPUS_FAST },
@@ -28,6 +29,7 @@ const DEFAULT_PRICES = {
   'claude-mythos-5-1': FABLE_51,
   'claude-fable-5': FABLE_5,
   'claude-mythos-5': FABLE_5,
+  'claude-sonnet-5-6': { in: 2, w5m: 2.5, w1h: 4, read: 0.1, out: 10 },
   'claude-sonnet-5-5': { in: 2, w5m: 2.5, w1h: 4, read: 0.1, out: 10 },
   'claude-sonnet-5': { in: 2, w5m: 2.5, w1h: 4, read: 0.2, out: 10 },
   'claude-sonnet-4-6': { in: 3, w5m: 3.75, w1h: 6, read: 0.3, out: 15 },
@@ -38,7 +40,7 @@ const DEFAULT_PRICES = {
 };
 
 export const WEB_SEARCH_USD = 0.01; // $10 per 1000 searches
-const DEFAULT_CHECKED = '2026-12-22';
+const DEFAULT_CHECKED = '2026-12-26';
 
 // Rates are data, not code: prices.json in the plugin data directory replaces individual
 // rows and `multiplier` applies a flat contracted discount, so refreshing them is one file

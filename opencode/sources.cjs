@@ -3,8 +3,11 @@ const { entryOf, modelKey, pathKey, projectName, projectSession, slim, claudeReq
 
 // Keep only projections in memory, not copies of transcripts. Always follow
 // the server's cursor; the first page and the current project are not all history.
+// `client` is the server's client, or a function that gives the client at each call: a window's client is new after the server
+// restarts, and the cache stays.
 function sources(client, caseSensitive = true) {
-  const rpc = client.rpc(contract);
+  const connect = typeof client === 'function' ? client : () => client;
+  const rpc = () => connect().rpc(contract);
   const cache = new Map();
   const normalize = d => caseSensitive ? pathKey(d) : pathKey(d).toLowerCase();
   // Threads deleted in OpenCode, from what the panel's server saved: asked again when the list changes or the server wrote a new
@@ -16,13 +19,13 @@ function sources(client, caseSensitive = true) {
   let backlog = Promise.resolve();
   async function start() {
     if (baseline?.cutoff) return;
-    const current = await rpc.legacy({ archive: false });
+    const current = await rpc().legacy({ archive: false });
     if (current.cutoff !== baseline?.cutoff) { archive = undefined; cache.clear(); }
     baseline = current;
   }
   const projectsOf = () => new Map(baseline.projects.map(p => [normalize(p.dir), p]));
   async function catalog() {
-    const models = new Map((await client.model.list()).data.map(m => [modelKey(m), m]));
+    const models = new Map((await connect().model.list()).data.map(m => [modelKey(m), m]));
     return { models, prices: JSON.stringify([...models].map(([key, m]) => [key, m.cost])) };
   }
   // A thread's row, read anew only when the thread, the models' prices or its running turn changed.
@@ -34,16 +37,16 @@ function sources(client, caseSensitive = true) {
     // Reading the history must not open old project locations or start their MCPs.
     const input = { sessionID: info.id };
     const [transcript, extra, metrics] = await Promise.all([
-      client.experimental.session.export(input),
-      rpc.receipts({ ...input, directory: dir }),
-      Object.hasOwn(active, info.id) ? client.experimental.session.contextUsage(input) : Promise.resolve({ steps: [] }),
+      connect().experimental.session.export(input),
+      rpc().receipts({ ...input, directory: dir }),
+      Object.hasOwn(active, info.id) ? connect().experimental.session.contextUsage(input) : Promise.resolve({ steps: [] }),
     ]);
     const requests = transcript.messages.filter(m => m.model?.providerID === 'claude-agent' && m.tokens &&
       (m.time.completed ?? m.time.created) >= baseline.cutoff).map(m => ({
       id: m.id, tokens: m.tokens, refs: (m.content ?? []).map(p => p.native).filter(v => v?.messageID && v?.sessionID)
         .map(({ messageID, sessionID }) => ({ messageID, sessionID })),
     })).filter(r => r.refs.length);
-    const details = requests.length ? (await rpc.claude({ requests })).details : {};
+    const details = requests.length ? (await rpc().claude({ requests })).details : {};
     const value = projectSession(info, transcript.messages, extra.items,
       { cutoff: baseline.cutoff, rates: baseline.rates, models, window: metrics.window,
         measuredMessage: metrics.steps.at(-1)?.messageID, details });
@@ -58,12 +61,12 @@ function sources(client, caseSensitive = true) {
   async function snapshot(directory) {
     await start();
     const projectFor = projectsOf();
-    const active = await client.session.active();
+    const active = await connect().session.active();
     const found = new Map(), listed = new Set();
     const known = await catalog(), { models, prices } = known;
     let cursor;
     do {
-      const page = await client.session.list(cursor ? { limit: 100, cursor } : { limit: 100, order: 'desc' });
+      const page = await connect().session.list(cursor ? { limit: 100, cursor } : { limit: 100, order: 'desc' });
       for (const info of page.data) {
         listed.add(info.id);
         if (info.metadata?.judgeOwner || info.time.updated < baseline.cutoff) continue;
@@ -75,7 +78,7 @@ function sources(client, caseSensitive = true) {
     for (const id of cache.keys()) if (!found.has(id)) cache.delete(id);
     const key = JSON.stringify([[...listed].sort(), prices, baseline.cutoff, renamedAt]);
     if (gone.key !== key) {
-      const kept = await Promise.resolve().then(() => rpc.kept({ except: [...listed] })).catch(() => ({ threads: [] }));
+      const kept = await Promise.resolve().then(() => rpc().kept({ except: [...listed] })).catch(() => ({ threads: [] }));
       gone = { key, threads: (kept.threads ?? []).map(record => {
         const value = projectSession(record.info, record.messages, record.receipts,
           { cutoff: baseline.cutoff, rates: baseline.rates, models, details: record.details ?? {} });
@@ -89,8 +92,8 @@ function sources(client, caseSensitive = true) {
       for (const [id, info] of saved ? found : []) if ((!saved.has(id) || (Object.hasOwn(titles, id) && titles[id] !== info.title)) && !sent.has(id)) {
         sent.add(id);
         backlog = backlog.then(async () => {
-          const { messages } = await client.experimental.session.export({ sessionID: id });
-          await rpc.keep({ info: { id, title: info.title, time: info.time, location: { directory: info.location.directory } },
+          const { messages } = await connect().experimental.session.export({ sessionID: id });
+          await rpc().keep({ info: { id, title: info.title, time: info.time, location: { directory: info.location.directory } },
             messages: messages.map(slim), requests: claudeRequests(messages) });
         }).catch(() => sent.delete(id));
       }
@@ -101,7 +104,7 @@ function sources(client, caseSensitive = true) {
       threads.push(value.thread);
       for (const [k, n] of Object.entries(value.unpriced)) unpriced[k] = (unpriced[k] ?? 0) + n;
     }
-    const limits = (await Promise.resolve().then(() => rpc.limits({})).catch(() => ({}))).limits;
+    const limits = (await Promise.resolve().then(() => rpc().limits({})).catch(() => ({}))).limits;
     // Freshest first, as the VS Code builder hands them over: the cache keeps a new thread at its end.
     threads.sort((a, b) => (a.lastAt < b.lastAt ? 1 : -1));
     const current = directory && projectFor.get(normalize(directory));
@@ -116,22 +119,22 @@ function sources(client, caseSensitive = true) {
     // table's row or from the thread read once.
     async entry(id, now = Date.now()) {
       await start();
-      const info = await client.session.get({ sessionID: id });
+      const info = await connect().session.get({ sessionID: id });
       if (!info || info.metadata?.judgeOwner) return;
-      const value = await row(info, await client.session.active(), await catalog());
+      const value = await row(info, await connect().session.active(), await catalog());
       return value ? entryOf(value.thread, now) : undefined;
     },
-    archived: async () => (archive ??= (await rpc.legacy({ archive: true })).threads),
+    archived: async () => (archive ??= (await rpc().legacy({ archive: true })).threads),
     async attachment(file) {
-      if (!file.startsWith('opencode-attachment:')) return rpc.attachment({ path: file });
+      if (!file.startsWith('opencode-attachment:')) return rpc().attachment({ path: file });
       const match = /^opencode-attachment:([^:]+):([^:]+):(\d+)$/.exec(file);
       if (!match) throw new Error('Неизвестная ссылка на вложение');
-      const msg = await client.session.message.get({ sessionID: decodeURIComponent(match[1]), messageID: decodeURIComponent(match[2]) });
+      const msg = await connect().session.message.get({ sessionID: decodeURIComponent(match[1]), messageID: decodeURIComponent(match[2]) });
       const found = msg.type === 'user' && msg.files?.[Number(match[3])];
       if (!found) throw new Error('В источнике OpenCode нет этого вложения');
       return { name: found.name ?? found.mime, mime: found.mime, data: found.data };
     },
-    onUpdate: fn => rpc.events.on('updated', data => {
+    onUpdate: fn => rpc().events.on('updated', data => {
       if (Number.isInteger(data?.kept)) renamedAt = data.kept;
       return fn(data);
     }),

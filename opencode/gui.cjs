@@ -83,8 +83,11 @@ module.exports = Plugin.define({
         };
       };
       container.append(grip, button, error, preview, frame);
-      let disposed = false, drawing = false, dirty = false, ready = false;
-      let data, currentClient, unsubscribe, timer, objectURL;
+      let disposed = false, drawing = false, dirty = false, ready = false, drawn = false;
+      let data, currentKey, currentClient, unsubscribe, timer, objectURL;
+      // The last table of each server and folder outlives this part of the plugin, which OpenCode starts afresh on a new revision
+      // and when a thread of another project opens: a new frame shows it at once, until fresh data replaces it.
+      const kept = window.__claudeUsagePanelKept ??= new Map();
       function closePreview() {
         preview.replaceChildren();
         preview.hidden = true;
@@ -119,7 +122,12 @@ module.exports = Plugin.define({
         if (ready && !disposed) frame.contentWindow.dispatchEvent(new MessageEvent('message', { data: message }));
       };
       const status = e => { if (!disposed) error.textContent = `Расход: ${e.message}`; };
-      const selectedClient = () => ctx.sessions.current()?.server.client ?? ctx.client;
+      // The server of the thread on screen, the app's own on a new thread's page. Its client is new after the server restarts,
+      // so the panel keeps its data while the server stays the same and reads the client at each call.
+      const selected = () => {
+        const server = ctx.sessions.current()?.server ?? ctx.servers?.list().map(id => ctx.servers.get(id)).find(item => item?.builtin);
+        return { key: server?.id ?? 'own', client: () => server?.client ?? ctx.client };
+      };
       // A new thread's page has no session, and OpenCode names no folder for it: the folder is the path the page shows under the
       // composer. A narrow window cuts that path with "…". OpenCode builds that row anew for each folder, so the whole path is
       // copied once per row and cut.
@@ -159,22 +167,38 @@ module.exports = Plugin.define({
         try {
           do {
             dirty = false;
-            const client = selectedClient();
-            if (client !== currentClient) {
+            const pick = selected();
+            if (pick.key !== currentKey) {
               unsubscribe?.();
-              data = sources(client, ctx.desktop?.os === 'linux');
-              currentClient = client;
+              data = sources(pick.client, ctx.desktop?.os === 'linux');
+              currentKey = pick.key;
+              currentClient = pick.client();
               unsubscribe = data.onUpdate(refresh);
               closePreview();
               post({ kind: 'source' });
+            } else if (pick.client() !== currentClient) {
+              // The same server, restarted: its events come on its new client.
+              unsubscribe?.();
+              currentClient = pick.client();
+              unsubscribe = data.onUpdate(refresh);
             }
             const current = ctx.sessions.current();
             const directory = place();
+            const shelf = `${currentKey}\n${directory ?? ''}`;
+            if (!drawn && kept.has(shelf)) {
+              post({ kind: 'live', data: kept.get(shelf).data });
+              post({ kind: 'busy', ids: kept.get(shelf).ids });
+              drawn = true;
+            }
             const value = await data.snapshot(directory);
             if (disposed || !opened()) return;
-            if (client !== selectedClient() || current?.key !== ctx.sessions.current()?.key || directory !== place()) { dirty = true; continue; }
+            if (pick.key !== selected().key || current?.key !== ctx.sessions.current()?.key || directory !== place()) { dirty = true; continue; }
             post({ kind: 'live', data: value.data });
             post({ kind: 'busy', ids: value.ids });
+            drawn = true;
+            kept.delete(shelf);
+            kept.set(shelf, { data: value.data, ids: value.ids });
+            for (const old of [...kept.keys()].slice(0, Math.max(0, kept.size - 4))) kept.delete(old);
             if (reveal) { post({ kind: 'reveal', id: reveal }); reveal = undefined; }
             error.textContent = '';
           } while (dirty);
@@ -190,7 +214,7 @@ module.exports = Plugin.define({
           try {
             if (message === 'ready') { await refresh(); return; }
             const source = data;
-            const current = () => source === data && currentClient === selectedClient() && opened() && !disposed;
+            const current = () => source === data && currentKey === selected().key && opened() && !disposed;
             if (message === 'archive' && source) {
               const threads = await source.archived();
               if (current()) post({ kind: 'archive', threads });
@@ -226,9 +250,9 @@ module.exports = Plugin.define({
       const entryAsked = event => {
         const { id, reply } = event.detail ?? {};
         if (typeof id !== 'string' || typeof reply !== 'function') return;
-        const client = selectedClient();
-        if (quiet?.client !== client) quiet = { client, source: sources(client, ctx.desktop?.os === 'linux') };
-        (client === currentClient && data ? data : quiet.source).entry(id).then(reply, status);
+        const pick = selected();
+        if (quiet?.key !== pick.key) quiet = { key: pick.key, source: sources(pick.client, ctx.desktop?.os === 'linux') };
+        (pick.key === currentKey && data ? data : quiet.source).entry(id).then(reply, status);
       };
       window.addEventListener('claude-usage-panel:entry', entryAsked);
       // The frame itself runs no scripts. Its trusted, bundled renderer gets
@@ -237,7 +261,7 @@ module.exports = Plugin.define({
       createEffect(() => {
         const shown = opened();
         place();
-        selectedClient();
+        selected();
         theme();
         button.textContent = shown ? 'Расход ▾' : 'Расход ▴';
         button.setAttribute('aria-expanded', String(shown));
@@ -248,7 +272,7 @@ module.exports = Plugin.define({
         if (shown) {
           void refresh();
           timer = setInterval(refresh, 3000); // recover missed events and service restarts
-        } else { closePreview(); unsubscribe?.(); unsubscribe = undefined; currentClient = undefined; }
+        } else { closePreview(); unsubscribe?.(); unsubscribe = undefined; currentClient = undefined; drawn = false; }
       });
       onCleanup(() => { disposed = true; clearInterval(timer); clearInterval(poll); closePreview(); unsubscribe?.(); window.removeEventListener('claude-usage-panel:show', showThread);
         window.removeEventListener('claude-usage-panel:entry', entryAsked); });

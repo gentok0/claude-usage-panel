@@ -572,9 +572,9 @@ function render() {
   if (revealing) reveal();
 }
 
-// Судья просит показать тред: он раскрывается и встаёт в начало видимой части. Если тред в данных есть, но его прячет
-// фильтр, очищается поиск, а потом период расширяется до первого, где тред виден; пока данные с тредом не пришли,
-// следующие перерисовки пробуют ещё 10 секунд.
+// Судья просит показать тред: он раскрывается и встаёт в начало видимой части, под прилипшей шапкой столбцов. Если тред
+// в данных есть, но его прячет фильтр, очищается поиск, затем область расширяется до всех проектов, а потом период — до
+// первого, где тред виден; пока данные с тредом не пришли, следующие перерисовки пробуют ещё 10 секунд.
 let revealing = null;
 function reveal() {
   const id = revealing.id;
@@ -582,15 +582,19 @@ function reveal() {
   if (row()) {
     revealing = null;
     if (!open.has(id)) { open.add(id); render(); }
-    row().scrollIntoView({ block: 'start' });
+    // Строка треда — display: contents, своего места на экране у неё нет: прокручивается область таблицы, к первой ячейке строки.
+    const cell = row().firstElementChild, area = document.querySelector('.scroll');
+    const head = document.querySelector('#list .hr > *');
+    area.scrollTop += cell.getBoundingClientRect().top - area.getBoundingClientRect().top - (head ? head.getBoundingClientRect().height : 0);
     return;
   }
   if (!(state.threads || []).some((t) => t.id === id)) { if (Date.now() > revealing.until) revealing = null; return; }
   const search = document.getElementById('search');
+  const scope = document.getElementById('scope');
   const wider = PERIODS[PERIODS.findIndex(([, days]) => days === period) + 1];
-  const control = search.value ? search : wider && document.getElementById('period');
+  const control = search.value ? search : !allProjects ? scope : wider && document.getElementById('period');
   if (!control) { revealing = null; return; }
-  control.value = control === search ? '' : String(wider[1]);
+  control.value = control === search ? '' : control === scope ? '1' : String(wider[1]);
   control.dispatchEvent(new Event(control === search ? 'input' : 'change', { bubbles: true }));
 }
 
@@ -723,9 +727,10 @@ document.addEventListener('click', (e) => {
 
 window.addEventListener('message', (e) => {
   const m = e.data;
+  // Another server's data comes next: what is bound to this one is dropped, and the rows stay on screen until that data comes.
   if (m && m.kind === 'source') {
-    state = { threads: [] }; archive = null; archiveAsked = false; merged = null; busy = new Set();
-    render(); return;
+    archive = null; archiveAsked = false; merged = null; busy = new Set();
+    return;
   }
   if (m && m.kind === 'busy') { busy = new Set(m.ids || []); refresh(); return; }
   if (m && m.kind === 'reveal') { revealing = { id: m.id, until: Date.now() + 10e3 }; render(); return; }
